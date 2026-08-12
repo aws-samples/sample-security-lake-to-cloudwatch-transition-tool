@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sl2cw"
+version = "0.1.0"
+description = "Security Lake to CloudWatch Logs IaC Generator"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "boto3",
+    "botocore[crt]",
+    "pydantic>=2",
+    "typer",
+    "sse-starlette",
+    "filelock",
+]
+
+[project.optional-dependencies]
+dev = [
+    "hypothesis",
+    "pytest",
+    "pytest-asyncio",
+    "moto[all]",
+    "httpx",
+]
+
+[project.scripts]
+sl2cw = "sl2cw.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sl2cw*"]
+
+[tool.setuptools.package-data]
+"sl2cw" = ["web/dist/**/*"]

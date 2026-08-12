@@ -1,0 +1,32 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-aws-mist text-aws-ink antialiased;
+    font-family: 'Inter', 'Amazon Ember', system-ui, -apple-system, sans-serif;
+  }
+}
+
+@layer components {
+  .aws-card {
+    @apply bg-white rounded-2xl border border-gray-100 shadow-aws;
+  }
+  .aws-card-elevated {
+    @apply bg-white rounded-2xl border border-gray-100 shadow-aws-md;
+  }
+  .aws-btn-primary {
+    @apply inline-flex items-center gap-2 px-5 py-2.5 bg-aws-purple text-white text-sm font-semibold rounded-xl
+           hover:bg-aws-violet active:scale-[0.98] transition-all shadow-aws;
+  }
+  .aws-btn-success {
+    @apply inline-flex items-center gap-2 px-5 py-2.5 bg-aws-cyan text-aws-ink text-sm font-semibold rounded-xl
+           hover:brightness-95 active:scale-[0.98] transition-all shadow-aws;
+  }
+  .aws-badge {
+    @apply inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium;
+  }
+}
