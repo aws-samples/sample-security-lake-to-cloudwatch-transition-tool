@@ -68,6 +68,10 @@ class PlanOptions(BaseModel):
     telemetry_region_scope: TelemetryRegionScope = TelemetryRegionScope.ALL_REGIONS
     telemetry_selected_regions: list[str] = []     # used when scope is SELECTED_REGIONS
     custom_source_mapping: dict[str, str] = {}     # SL custom source name -> CW pipeline source connector
+    # Optional organizational scope for telemetry and centralization rules, in the
+    # ObservabilityAdmin scope syntax, e.g. "AccountId = '123456789012'". When unset,
+    # telemetry rules apply to the whole organization and centralization rules use '*'.
+    scope: Optional[str] = None
 
 
 class PlanWarning(BaseModel):

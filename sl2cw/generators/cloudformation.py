@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Optional
 
 from sl2cw.generators.base import IaCGenerator
@@ -213,6 +214,8 @@ class CloudFormationGenerator(IaCGenerator):
                         lines.append(f"        Regions:")
                         for region in source_regions:
                             lines.append(f"          - {yaml_safe(region)}")
+            if plan.options.scope:
+                lines.append(f"        Scope: {json.dumps(plan.options.scope)}")
             lines.append("")
             resource_count += 1
 
@@ -278,7 +281,7 @@ class CloudFormationGenerator(IaCGenerator):
             lines.append("      RuleName: sl2cw-centralize-all")
             lines.append("      Rule:")
             lines.append("        Source:")
-            lines.append("          Scope: '*'")
+            lines.append(f"          Scope: {json.dumps(plan.options.scope) if plan.options.scope else chr(39) + chr(42) + chr(39)}")
             lines.append("          Regions:")
             for r in all_regions:
                 lines.append(f"            - {r}")
@@ -300,7 +303,7 @@ class CloudFormationGenerator(IaCGenerator):
                 lines.append("      RuleName: sl2cw-centralize-eks")
                 lines.append("      Rule:")
                 lines.append("        Source:")
-                lines.append("          Scope: '*'")
+                lines.append(f"          Scope: {json.dumps(plan.options.scope) if plan.options.scope else chr(39) + chr(42) + chr(39)}")
                 lines.append("          Regions:")
                 for r in all_regions:
                     lines.append(f"            - {r}")
