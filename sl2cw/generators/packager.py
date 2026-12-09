@@ -21,24 +21,41 @@ Generated: {generated_at}
 
 ## Deployment Order
 
-Deploy the IaC files in the numbered order shown above. Each file is
-self-contained and idempotent — you can safely re-apply them.
+Deploy the IaC files in the numbered order shown above.
 
 ## Prerequisites
 
-Before deploying, ensure the IAM principal running the deployment has the
-permissions listed in `01-prerequisites.*` and that all items in the
-plan prerequisites checklist are satisfied.
+Before deploying organization-level rules (files 01 and 02):
+
+1. Turn on CloudWatch telemetry configuration for the organization from the
+   management account (CloudWatch console, Settings, Telemetry config). This
+   enables trusted access between AWS Organizations and CloudWatch and starts
+   resource discovery.
+2. Deploy from the organization management account, or from a CloudWatch
+   delegated administrator account. The centralization destination account
+   should be the account you deploy 02 into.
+3. Review the scope of the rules. Telemetry rules apply to the whole
+   organization and all selected regions unless the package was generated with
+   a scope. Regenerate with `--scope "AccountId = '<account-id>'"` to limit a
+   first deployment to one account.
+
+Template 04 (S3 Tables query access) creates Lake Formation grants on the
+`logs` database, which only exists after log data has flowed through the S3
+Tables integration from template 02. Deploy 04 after data has arrived. Lake
+Formation permission version 4 or higher is required.
+
+Template 05 (subscription filters) needs a Kinesis stream and an IAM role for
+each subscriber. These are not generated because the subscriber owns them.
 
 ## Files
 
-- `discovery-report.json` — Read-only snapshot of your Security Lake configuration.
-- `plan.json`             — Mapping decisions made by sl2cw (retention, encryption, subscribers).
-- IaC templates           — Deploy in the numbered order listed above.
+- `discovery-report.json` - Read-only snapshot of your Security Lake configuration.
+- `plan.json`             - Mapping decisions made by sl2cw (retention, encryption, subscribers).
+- IaC templates           - Deploy in the numbered order listed above.
 
 ## More Information
 
-See https://github.com/aws-samples/sl2cw for full documentation.
+See the README in the repository this package was generated from.
 """
 
 

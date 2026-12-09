@@ -15,7 +15,9 @@ from typing import Optional
 from sl2cw.generators.base import IaCGenerator
 from sl2cw.generators.sanitize import hcl_safe, safe_resource_name
 from sl2cw.planning.models import IaCFile, GenerationPlan, TelemetryRegionScope
-from sl2cw.data_sources import SOURCE_TO_TELEMETRY as _SOURCE_TO_TELEMETRY
+from sl2cw.data_sources import SOURCE_TO_CW_DATA_SOURCE as _SOURCE_TO_CW
+from sl2cw.generators.serialize import to_hcl
+from sl2cw.generators.telemetry_rules import build_telemetry_rules
 
 
 def _safe_id(name: str) -> str:
@@ -44,66 +46,36 @@ class TerraformGenerator(IaCGenerator):
             '',
         ]
 
-        # Merge sources that share the same ResourceType+TelemetryType into one rule
-        rule_map: dict[str, dict] = {}
-        rule_sources: dict[str, list[str]] = {}
+        if plan.options.ocsf_version or any(plan.options.ocsf_per_source.values()):
+            lines[1:1] = [
+                '# NOTE: OCSF transformation was requested, but the awscc provider has no',
+                '# telemetry pipelines resource. Generate the CloudFormation output to get',
+                '# 03-ocsf-transformers.yaml, or deploy it with aws_cloudformation_stack.',
+            ]
+        for rule in build_telemetry_rules(plan):
+            res_name = f"telemetry_{_safe_id(rule['primary_source'])}"
+            body: dict = {
+                "ResourceType": rule["ResourceType"],
+                "TelemetryType": rule["TelemetryType"],
+            }
+            if rule["TelemetrySourceTypes"]:
+                body["TelemetrySourceTypes"] = rule["TelemetrySourceTypes"]
+            if rule["Destination"]:
+                body["DestinationConfiguration"] = rule["Destination"]
+            if rule["AllRegions"]:
+                body["AllRegions"] = True
+            elif rule["Regions"]:
+                body["AllRegions"] = False
+                body["Regions"] = rule["Regions"]
+            if rule["Scope"]:
+                body["Scope"] = rule["Scope"]
 
-        for sm in plan.source_mappings:
-            mapping = _SOURCE_TO_TELEMETRY.get(sm.source_name)
-            if not mapping:
-                raise ValueError(
-                    f"Source '{sm.source_name}' (account={sm.account_id}, region={sm.region}) "
-                    f"has no telemetry mapping in SOURCE_TO_TELEMETRY. This source is either "
-                    f"unsupported or its data source definition is incomplete. Cannot generate "
-                    f"IaC without a valid mapping."
-                )
-            key = f"{mapping['ResourceType']}|{mapping['TelemetryType']}"
-            if key not in rule_map:
-                rule_map[key] = {
-                    "ResourceType": mapping["ResourceType"],
-                    "TelemetryType": mapping["TelemetryType"],
-                    "TelemetrySourceTypes": list(mapping["TelemetrySourceTypes"]),
-                }
-                rule_sources[key] = []
-            else:
-                for tst in mapping["TelemetrySourceTypes"]:
-                    if tst not in rule_map[key]["TelemetrySourceTypes"]:
-                        rule_map[key]["TelemetrySourceTypes"].append(tst)
-            if sm.source_name not in rule_sources[key]:
-                rule_sources[key].append(sm.source_name)
-
-        for key, mapping in rule_map.items():
-            sources_in_rule = rule_sources[key]
-            primary_source = sources_in_rule[0]
-            res_name = f"telemetry_{_safe_id(primary_source)}"
-            rule_name = f"sl2cw-telemetry-{primary_source.lower().replace('_', '-')}"
-            tst = mapping["TelemetrySourceTypes"]
-
-            if len(sources_in_rule) > 1:
-                lines.append(f'# Merged from Security Lake sources: {", ".join(sources_in_rule)}')
+            if len(rule["sources"]) > 1:
+                lines.append(f'# Merged from Security Lake sources: {", ".join(rule["sources"])}')
             lines.append(f'resource "awscc_observabilityadmin_organization_telemetry_rule" "{res_name}" {{')
-            lines.append(f'  rule_name = "{hcl_safe(rule_name)}"')
-            lines.append(f'  rule {{')
-            lines.append(f'    resource_type = "{hcl_safe(mapping["ResourceType"])}"')
-            lines.append(f'    telemetry_type = "{hcl_safe(mapping["TelemetryType"])}"')
-            if tst:
-                tst_str = ", ".join(f'"{hcl_safe(t)}"' for t in tst)
-                lines.append(f'    telemetry_source_types = [{tst_str}]')
-            # Region scope
-            if plan.options.telemetry_region_scope == TelemetryRegionScope.ALL_REGIONS:
-                lines.append(f'    all_regions = true')
-            else:
-                lines.append(f'    all_regions = false')
-                if plan.options.telemetry_selected_regions:
-                    regions_str = ", ".join(f'"{hcl_safe(r)}"' for r in sorted(plan.options.telemetry_selected_regions))
-                    lines.append(f'    regions = [{regions_str}]')
-                else:
-                    source_regions = sorted({s.region for s in plan.source_mappings if s.source_name in sources_in_rule})
-                    if source_regions:
-                        regions_str = ", ".join(f'"{hcl_safe(r)}"' for r in source_regions)
-                        lines.append(f'    regions = [{regions_str}]')
-            lines.append(f'  }}')
-            lines.append(f'}}')
+            lines.append(f'  rule_name = "{hcl_safe(rule["rule_name"])}"')
+            lines.append(f'  rule = {to_hcl(body, 1)}')
+            lines.append('}')
             lines.append('')
 
         content = "\n".join(lines) + "\n"
@@ -113,126 +85,16 @@ class TerraformGenerator(IaCGenerator):
         all_regions = sorted({sm.region for sm in plan.source_mappings})
         dest_account = plan.options.destination_account_id
         dest_region = plan.options.destination_region
+        scope = plan.options.scope or "*"
+        has_eks = any(sm.source_name == "EKS_AUDIT" for sm in plan.source_mappings)
+        has_lf_subs = any(sm.delivery_mechanism == "S3_TABLES" for sm in plan.subscriber_mappings)
 
         lines = [
-            '# Single Organization Centralization Rule',
+            '# Organization Centralization Rules',
             '#',
             '# Uses awscc provider (AWS Cloud Control).',
-            '',
-        ]
-
-        if not dest_account or not dest_region:
-            if not dest_account:
-                lines.extend([
-                    'variable "destination_account_id" {',
-                    '  type        = string',
-                    '  description = "The AWS account ID where centralized logs will be stored."',
-                    '}',
-                    '',
-                ])
-            if not dest_region:
-                lines.extend([
-                    'variable "destination_region" {',
-                    '  type        = string',
-                    '  description = "The AWS region where centralized logs will be stored."',
-                    '  default     = "us-east-1"',
-                    '}',
-                    '',
-                ])
-
-        regions_str = ", ".join(f'"{r}"' for r in all_regions)
-        acct = f'"{dest_account}"' if dest_account else "var.destination_account_id"
-        reg = f'"{dest_region}"' if dest_region else "var.destination_region"
-
-        lines.append('resource "awscc_observabilityadmin_organization_centralization_rule" "centralize_all" {')
-        lines.append('  rule_name = "sl2cw-centralize-all"')
-        lines.append('  rule {')
-        lines.append('    source {')
-        lines.append(f'      regions = [{regions_str}]')
-        lines.append('    }')
-        lines.append('    destination {')
-        lines.append(f'      account = {acct}')
-        lines.append(f'      region  = {reg}')
-        lines.append('    }')
-        lines.append('  }')
-        lines.append('}')
-        lines.append('')
-
-        content = "\n".join(lines) + "\n"
-        return IaCFile(filename="02-centralization-rules.tf", content=content, deployment_order=2)
-
-    def generate_ocsf_transformers(self, plan: GenerationPlan) -> Optional[IaCFile]:
-        ocsf_sources = []
-        for sm in plan.source_mappings:
-            version = plan.options.ocsf_per_source.get(sm.source_name)
-            if not version and plan.options.ocsf_version:
-                version = plan.options.ocsf_version.value
-            if version:
-                ocsf_sources.append((sm, version.replace("v", "")))
-
-        if not ocsf_sources:
-            return None
-
-        lines = [
-            '# OCSF Telemetry Pipelines — one per source with OCSF transformation',
-            '#',
-            '# Uses awscc provider (AWS Cloud Control).',
-            '',
-            'variable "pipeline_role_arn" {',
-            '  type        = string',
-            '  description = "IAM role ARN the pipeline assumes to read from CloudWatch Logs."',
-            '}',
-            '',
-        ]
-
-        seen: set[str] = set()
-        for sm, version_num in ocsf_sources:
-            if sm.source_name in seen:
-                continue
-            seen.add(sm.source_name)
-            res_name = f"ocsf_{_safe_id(sm.source_name)}"
-            pipeline_name = f"sl2cw-ocsf-{sm.source_name.lower().replace('_', '-')}"
-            source_key = sm.source_name.lower().replace("_", "-")
-
-            lines.append(f'resource "awscc_observabilityadmin_telemetry_pipelines" "{res_name}" {{')
-            lines.append(f'  name = "{pipeline_name}"')
-            lines.append(f'  configuration {{')
-            lines.append(f'    body = <<-EOT')
-            lines.append(f'pipeline:')
-            lines.append(f'  source:')
-            lines.append(f'    cloudwatch_logs:')
-            lines.append(f'      log_event_metadata:')
-            lines.append(f'        data_source_name: "{source_key}"')
-            lines.append(f'        data_source_type: "default"')
-            lines.append(f'      aws:')
-            lines.append(f'        sts_role_arn: "${{var.pipeline_role_arn}}"')
-            lines.append(f'  processor:')
-            lines.append(f'    - ocsf:')
-            lines.append(f'        version: "{version_num}"')
-            lines.append(f'        mapping_version: "{version_num}.0"')
-            lines.append(f'        schema:')
-            lines.append(f'          {source_key}:')
-            lines.append(f'  sink:')
-            lines.append(f'    - cloudwatch_logs:')
-            lines.append(f'        log_group: "@original"')
-            lines.append(f'EOT')
-            lines.append(f'  }}')
-            lines.append(f'}}')
-            lines.append('')
-
-        content = "\n".join(lines) + "\n"
-        return IaCFile(filename="03-ocsf-transformers.tf", content=content, deployment_order=3)
-
-    def generate_s3_tables_query_access(self, plan: GenerationPlan) -> Optional[IaCFile]:
-        lf_subs = [sm for sm in plan.subscriber_mappings if sm.delivery_mechanism == "S3_TABLES"]
-        if not lf_subs:
-            return None
-
-        # Determine the destination account for bucket naming uniqueness
-        dest_account = plan.options.destination_account_id
-
-        lines = [
-            '# S3 Tables and Lake Formation query access',
+            '# The destination_account_id variable declared here is also used by',
+            '# 04-s3-tables-and-query-access.tf (Terraform loads all files in one module).',
             '',
         ]
 
@@ -240,29 +102,130 @@ class TerraformGenerator(IaCGenerator):
             lines.extend([
                 'variable "destination_account_id" {',
                 '  type        = string',
-                '  description = "AWS account ID where centralized logs are stored. Used for unique bucket naming."',
+                '  description = "The AWS account ID where centralized logs will be stored."',
+                '}',
+                '',
+            ])
+        if not dest_region:
+            lines.extend([
+                'variable "destination_region" {',
+                '  type        = string',
+                '  description = "The AWS region where centralized logs will be stored."',
+                '  default     = "us-east-1"',
                 '}',
                 '',
             ])
 
-        for sub in lf_subs:
-            res_name = f"s3_table_{_safe_id(sub.subscriber_name)}"
-            # Include account ID in bucket name for global uniqueness
-            if dest_account:
-                bucket_name = f"sl2cw-{dest_account}-{_safe_id(sub.subscriber_name).lower()}"
-                lines.append(f'# Subscriber: {sub.subscriber_name} (principal: {sub.principal})')
-                lines.append(f'resource "aws_s3tables_table_bucket" "{res_name}" {{')
-                lines.append(f'  name = "{bucket_name}"')
-                lines.append(f'}}')
-            else:
-                lines.append(f'# Subscriber: {sub.subscriber_name} (principal: {sub.principal})')
-                lines.append(f'resource "aws_s3tables_table_bucket" "{res_name}" {{')
-                lines.append(f'  name = "sl2cw-${{var.destination_account_id}}-{_safe_id(sub.subscriber_name).lower()}"')
-                lines.append(f'}}')
+        acct = f'"{hcl_safe(dest_account)}"' if dest_account else "var.destination_account_id"
+        acct_in_str = hcl_safe(dest_account) if dest_account else "${var.destination_account_id}"
+        reg = f'"{hcl_safe(dest_region)}"' if dest_region else "var.destination_region"
+
+        def rule_block(name: str, criteria: str, extra_dest: str = "") -> list[str]:
+            regions_hcl = to_hcl(all_regions)
+            out = [
+                f'resource "awscc_observabilityadmin_organization_centralization_rule" "{name}" {{',
+                f'  rule_name = "sl2cw-centralize-{"eks" if name.endswith("eks") else "all"}"',
+                '  rule = {',
+                '    source = {',
+                f'      scope   = "{hcl_safe(scope)}"',
+                f'      regions = {regions_hcl}',
+                '      source_logs_configuration = {',
+                '        encrypted_log_group_strategy = "SKIP"',
+                f'        log_group_selection_criteria = "{hcl_safe(criteria)}"',
+                '      }',
+                '    }',
+                '    destination = {',
+                f'      account = {acct}',
+                f'      region  = {reg}',
+            ]
+            if extra_dest:
+                out.append(extra_dest)
+            out.extend(['    }', '  }', '}', ''])
+            return out
+
+        if all_regions:
+            lines.extend(rule_block(
+                "centralize_all",
+                "LogGroupName LIKE '%' AND LogGroupName NOT LIKE '/aws/eks/%'" if has_eks else "LogGroupName LIKE '%'",
+            ))
+            if has_eks:
+                lines.extend(rule_block(
+                    "centralize_eks",
+                    "LogGroupName LIKE '/aws/eks/%'",
+                    '      destination_logs_configuration = {\n'
+                    '        log_group_name_configuration = {\n'
+                    '          log_group_name_pattern = "centralized/eks-audit"\n'
+                    '        }\n'
+                    '      }',
+                ))
+            if has_lf_subs:
+                log_sources: list[tuple[str, str]] = []
+                seen: set[tuple[str, str]] = set()
+                for sm in plan.source_mappings:
+                    cw = _SOURCE_TO_CW.get(sm.source_name)
+                    if not cw or not cw.get("name") or not cw.get("type"):
+                        continue
+                    k = (cw["name"], cw["type"])
+                    if k not in seen:
+                        seen.add(k)
+                        log_sources.append(k)
+                lines.extend([
+                    '# S3 Tables integration for Lake Formation subscribers.',
+                    'resource "aws_iam_role" "s3_table_integration" {',
+                    '  name = "sl2cw-s3-table-integration"',
+                    '  assume_role_policy = jsonencode({',
+                    '    Version = "2012-10-17"',
+                    '    Statement = [{',
+                    '      Effect    = "Allow"',
+                    '      Principal = { Service = "logs.amazonaws.com" }',
+                    '      Action    = "sts:AssumeRole"',
+                    f'      Condition = {{ StringEquals = {{ "aws:SourceAccount" = {acct} }} }}',
+                    '    }]',
+                    '  })',
+                    '}',
+                    '',
+                    'resource "aws_iam_role_policy" "s3_table_integration" {',
+                    '  name = "S3TableWrite"',
+                    '  role = aws_iam_role.s3_table_integration.id',
+                    '  policy = jsonencode({',
+                    '    Version = "2012-10-17"',
+                    '    Statement = [{',
+                    '      Effect    = "Allow"',
+                    '      Action    = "logs:integrateWithS3Table"',
+                    f'      Resource  = "arn:aws:logs:*:{acct_in_str}:log-group:*"',
+                    f'      Condition = {{ StringEquals = {{ "aws:ResourceAccount" = {acct} }} }}',
+                    '    }]',
+                    '  })',
+                    '}',
+                    '',
+                    'resource "awscc_observabilityadmin_s3_table_integration" "this" {',
+                    '  encryption = { sse_algorithm = "AES256" }',
+                    '  role_arn   = aws_iam_role.s3_table_integration.arn',
+                ])
+                if log_sources:
+                    items = ", ".join(f'{{ name = "{hcl_safe(n)}", type = "{hcl_safe(t)}" }}' for n, t in log_sources)
+                    lines.append(f'  log_sources = [{items}]')
+                lines.extend(['}', ''])
+        else:
+            lines.append('# No centralization rule generated: no source regions found.')
             lines.append('')
 
         content = "\n".join(lines) + "\n"
-        return IaCFile(filename="04-s3-tables-and-query-access.tf", content=content, deployment_order=4)
+        return IaCFile(filename="02-centralization-rules.tf", content=content, deployment_order=2)
+
+    def generate_ocsf_transformers(self, plan: GenerationPlan) -> Optional[IaCFile]:
+        # The awscc provider has no telemetry pipelines resource, so OCSF pipelines
+        # cannot be expressed in Terraform today. Use the CloudFormation output
+        # (03-ocsf-transformers.yaml), for example through an aws_cloudformation_stack
+        # resource, until the provider adds the resource type.
+        return None
+
+    def generate_s3_tables_query_access(self, plan: GenerationPlan) -> Optional[IaCFile]:
+        # Lake Formation query access for S3 Tables (registering the system-managed
+        # s3tablescatalog with federation and granting per-subscriber access) is only
+        # generated for CloudFormation. Returning None here avoids emitting stub
+        # resources that do not create working access.
+        return None
 
     def generate_subscription_filters(self, plan: GenerationPlan) -> Optional[IaCFile]:
         kinesis_subs = [sm for sm in plan.subscriber_mappings if sm.delivery_mechanism in ("KINESIS_STREAMS", "KINESIS_FIREHOSE")]
