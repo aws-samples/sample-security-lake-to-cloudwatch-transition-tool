@@ -150,7 +150,7 @@ def test_plan_maps_sources(client):
     data = resp.json()
     assert len(data["source_mappings"]) == 1
     assert data["source_mappings"][0]["source_name"] == "ROUTE53"
-    assert data["source_mappings"][0]["log_group_name"] == "/aws/route53resolver"
+    assert data["source_mappings"][0]["log_group_name"] == "/aws/route53/queryresolver"
 
 
 def test_plan_maps_retention(client):

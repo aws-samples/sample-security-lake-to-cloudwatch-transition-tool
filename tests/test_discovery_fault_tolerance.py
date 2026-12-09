@@ -26,13 +26,11 @@ from sl2cw.discovery.runner import run_discovery
 API_CALL_NAMES = [
     "sts:GetCallerIdentity",
     "securitylake:ListDataLakes",
-    "securitylake:GetDataLakeSources",
     "securitylake:GetDataLakeOrganizationConfiguration",
     "securitylake:ListLogSources",
     "securitylake:ListSubscribers",
     "organizations:ListAccounts",
     "organizations:ListOrganizationalUnitsForParent",
-    "securitylake:ListDataLakeExceptions",
 ]
 
 
