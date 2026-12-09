@@ -237,6 +237,14 @@ def discover(
     discovery_timeout: int = typer.Option(
         300, "--discovery-timeout", help="Discovery timeout in seconds."
     ),
+    scope: Optional[str] = typer.Option(
+        None,
+        "--scope",
+        help=(
+            "Limit telemetry and centralization rules to part of the organization, "
+            "for example \"AccountId = '123456789012'\". Default: the whole organization."
+        ),
+    ),
 ) -> None:
     """Run the full discovery and generation pipeline in headless mode."""
     if not headless:
@@ -249,7 +257,7 @@ def discover(
 
     try:
         exit_code = asyncio.run(
-            _run_headless(format, output, ocsf_version, region, profile, redact, max_accounts, discovery_timeout)
+            _run_headless(format, output, ocsf_version, region, profile, redact, max_accounts, discovery_timeout, scope)
         )
     except KeyboardInterrupt:
         typer.echo("Interrupted.", err=True)
@@ -267,6 +275,7 @@ async def _run_headless(
     redact: bool = False,
     max_accounts: int = 1000,
     discovery_timeout: int = 300,
+    scope: Optional[str] = None,
 ) -> int:
     """Execute the full pipeline and return an exit code (0/1/2)."""
     import botocore.exceptions
@@ -347,6 +356,7 @@ async def _run_headless(
             iac_format=iac_format,
             ocsf_version=ocsf_ver,
             region_override=region,
+            scope=scope,
         )
         plan = build_plan(discovery_report, options)
         typer.echo(
@@ -436,4 +446,3 @@ def _print_summary(plan, iac_files, zip_path: pathlib.Path) -> None:
             resource = f" [{w.affected_resource}]" if w.affected_resource else ""
             typer.echo(f"  [{w.category}]{resource} {w.message}")
     typer.echo("=" * 60)
-    typer.echo("Done. Exit code: 0")

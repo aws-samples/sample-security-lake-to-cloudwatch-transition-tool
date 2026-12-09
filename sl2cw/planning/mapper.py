@@ -125,11 +125,9 @@ def map_source(source: DataLakeSource) -> SourceMapping:
 
 _IAM_PERMISSIONS = [
     "securitylake:ListDataLakes",
-    "securitylake:GetDataLakeSources",
     "securitylake:GetDataLakeOrganizationConfiguration",
     "securitylake:ListLogSources",
     "securitylake:ListSubscribers",
-    "securitylake:ListDataLakeExceptions",
     "organizations:ListAccounts",
     "organizations:ListOrganizationalUnitsForParent",
     "logs:DescribeLogGroups",
