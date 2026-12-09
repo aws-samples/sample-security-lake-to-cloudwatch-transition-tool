@@ -153,6 +153,17 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="sl2cw", docs_url="/api/docs", redoc_url=None)
 
+    # Reject requests whose Host header is not a loopback name. The server only binds
+    # to localhost, but without this check a DNS rebinding attack from a web page
+    # could still read the session token and drive the API with the user's AWS
+    # credentials. "testserver" is the host name used by FastAPI's TestClient.
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"],
+    )
+
     # M-3: Dynamic CORS origins based on the port being used
     _port = os.environ.get("_SL2CW_INTERNAL_PORT", "3000")
     app.add_middleware(
