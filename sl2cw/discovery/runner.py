@@ -32,6 +32,16 @@ logger = logging.getLogger("sl2cw.discovery")
 
 TOTAL_STEPS = 7
 
+_STEP_API_CALLS = {
+    "GetCallerIdentity": "sts:GetCallerIdentity",
+    "ListDataLakes": "securitylake:ListDataLakes",
+    "GetDataLakeOrganizationConfiguration": "securitylake:GetDataLakeOrganizationConfiguration",
+    "ListLogSources": "securitylake:ListLogSources",
+    "ListSubscribers": "securitylake:ListSubscribers",
+    "ListAccounts": "organizations:ListAccounts",
+    "ListOrganizationalUnitsForParent": "organizations:ListOrganizationalUnitsForParent",
+}
+
 
 def _sl_error_msg(exc: botocore.exceptions.ClientError, operation: str) -> str:
     """Return a human-friendly error message for Security Lake ClientErrors."""
@@ -83,11 +93,14 @@ async def run_discovery(
                 "Stopping early with data collected so far.",
                 elapsed, timeout_seconds, step_name,
             )
+            # A timeout means this step's data is missing, so report it as an error
+            # against the canonical API call name. Planning treats a missing
+            # ListLogSources or ListSubscribers as incomplete discovery.
             warnings.append(
                 DiscoveryWarning(
-                    api_call=step_name,
+                    api_call=_STEP_API_CALLS.get(step_name, step_name),
                     message=f"Discovery timed out after {int(elapsed)}s (limit: {timeout_seconds}s). Results may be incomplete.",
-                    severity="warning",
+                    severity="error",
                 )
             )
             return True
