@@ -100,7 +100,19 @@ def _make_securitylake_client():
     def _get_paginator(operation_name: str) -> MagicMock:
         paginator = MagicMock()
         if operation_name == "list_log_sources":
-            paginator.paginate.return_value = [{"sources": []}]
+            paginator.paginate.return_value = [
+                {
+                    "sources": [
+                        {
+                            "account": "123456789012",
+                            "region": "us-east-1",
+                            "sources": [
+                                {"awsLogSource": {"sourceName": "ROUTE53", "sourceVersion": "2.0"}}
+                            ],
+                        }
+                    ]
+                }
+            ]
         elif operation_name == "list_subscribers":
             paginator.paginate.return_value = [
                 {
@@ -352,10 +364,10 @@ def test_full_discovery_pipeline_emits_progress_events():
     assert len(complete_events) == 1, "Expected exactly one 'complete' event"
     assert len(progress_events) > 0, "Expected progress events before the complete event"
 
-    # Each progress event should have total == 9
+    # Each progress event should have total == 7
     for evt in progress_events:
-        assert evt.total == 9, f"Expected total=9 in progress event, got {evt.total}"
+        assert evt.total == 7, f"Expected total=7 in progress event, got {evt.total}"
 
-    # completed counter on the final complete event should be 9
-    assert complete_events[0].completed == 9, \
-        f"Expected completed=9 on complete event, got {complete_events[0].completed}"
+    # completed counter on the final complete event should be 7
+    assert complete_events[0].completed == 7, \
+        f"Expected completed=7 on complete event, got {complete_events[0].completed}"

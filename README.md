@@ -72,9 +72,10 @@ sl2cw discover --headless --redact --output ./output
 | `--region` | AWS region | *(from credential chain)* | Override the default AWS region |
 | `--redact` | — | false | Redact sensitive fields (account IDs, ARNs) in exported JSON |
 | `--max-accounts` | integer | `1000` | Maximum number of accounts to discover |
-| `--discovery-timeout` | seconds | `300` | Discovery timeout in seconds |
+| `--discovery-timeout` | seconds | `300` | Discovery timeout in seconds. A timeout is reported as incomplete discovery and the command exits with code 2 |
+| `--scope` | expression | *(whole organization)* | Limit telemetry and centralization rules, for example `AccountId = '123456789012'` |
 
-**Exit codes:** `0` on success, `1` on AWS API failure, `2` on validation error or incomplete discovery.
+**Exit codes:** `0` on success, `1` on AWS API failure, `2` on validation error or incomplete discovery (including a discovery timeout).
 
 ---
 
@@ -118,11 +119,9 @@ The following read-only IAM permissions are required before running sl2cw:
 ```
 sts:GetCallerIdentity
 securitylake:ListDataLakes
-securitylake:GetDataLakeSources
 securitylake:GetDataLakeOrganizationConfiguration
 securitylake:ListLogSources
 securitylake:ListSubscribers
-securitylake:ListDataLakeExceptions
 organizations:ListAccounts
 organizations:ListRoots
 organizations:ListOrganizationalUnitsForParent
@@ -235,13 +234,22 @@ Create one role per subscriber and provide the Role ARN and Destination Stream A
 
 | Feature | CloudFormation | Terraform | CDK |
 |---|---|---|---|
-| Telemetry enablement | ✅ Full | ✅ Full | ✅ Full |
-| Centralization rules | ✅ Full (includes S3 Tables Integration for LF subscribers) | ✅ Centralization only (no S3 Tables Integration) | ✅ Full |
-| OCSF transformers | ✅ Full (deduplicates by data_source pair) | ✅ Basic | ✅ Full |
-| S3 Tables + LakeFormation | ✅ Full (IAM role, LF resource registration, per-subscriber grants) | ⚠️ Stub only (S3 Tables bucket resource) | ⚠️ Stub only (TODO placeholder) |
-| Subscription filters | ✅ Full | ✅ Full | ✅ Full |
+| Telemetry enablement (with retention, destination and flow log settings) | Full | Full (awscc provider) | Full |
+| Centralization rules (including the separate EKS rule) | Full | Full | Full |
+| S3 Tables integration for Lake Formation subscribers | Full | Full (in `02`) | Not generated |
+| OCSF transformers | Full | Not generated | Full |
+| S3 Tables query access (Lake Formation registration and grants) | Full | Not generated | Not generated |
+| Subscription filters | Full | Full | Full |
 
-> **Terraform/CDK limitation:** The Terraform and CDK generators currently produce minimal stubs for LakeFormation integration. Terraform creates only the S3 Tables bucket resource; CDK outputs a TODO placeholder. Neither generates the IAM role, LakeFormation resource registration, or per-subscriber permission grants. If you have LAKEFORMATION subscribers, use CloudFormation output or reference it to build the equivalent manually.
+> **Use CloudFormation for Lake Formation subscribers and OCSF.** The awscc Terraform provider has no telemetry pipelines resource, so OCSF pipelines cannot be expressed in Terraform yet. Lake Formation query access (registering the system-managed `s3tablescatalog` and granting access per subscriber) is generated only for CloudFormation. When these are needed, generate the CloudFormation output for those templates, or deploy the CloudFormation templates from Terraform with `aws_cloudformation_stack`.
+
+> **Limit the first deployment with `--scope`.** By default, telemetry rules apply to every account in the organization and to all selected regions. Pass `--scope "AccountId = '123456789012'"` to `sl2cw discover --headless` to apply the rules and the centralization source to one account first. The same value is used in all three formats. Changing the scope of a deployed multi-region telemetry rule can take several minutes and may time out in CloudFormation, so choose the scope before the first deployment.
+
+> **Cleaning up.** Deleting an organization telemetry rule does not delete the resources it created, such as VPC flow logs and the log groups that receive the data. Remove those separately.
+
+> **`--redact`** applies to the exported JSON files. Account IDs that appear in the generated IaC (for example Lake Formation grants) are not redacted.
+
+> **Security.** The web UI binds to localhost only and rejects requests whose Host header is not a loopback name, so a web page cannot reach it through DNS rebinding.
 
 The package also includes:
 - `README.md` — deployment instructions and prerequisites checklist
