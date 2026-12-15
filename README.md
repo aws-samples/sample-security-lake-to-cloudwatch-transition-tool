@@ -198,6 +198,9 @@ The exported ZIP package (`sl2cw-output-{timestamp}.zip`) contains the following
 > **Prerequisites for template 04 (S3 Tables + LakeFormation):**
 > - AWS Lake Formation **permission version 4** (or higher) must be enabled in the destination account. Earlier permission versions do not support S3 Tables catalog resources. Enable via the Lake Formation console → Settings → Permission version.
 > - The S3 Tables integration (template 02) must be deployed and data must be flowing before the `logs` database exists.
+> - Template 04 registers the table buckets with Lake Formation and then creates the `s3tablescatalog` federated catalog in the Glue Data Catalog. If you already turned on the S3 Tables integration with AWS analytics services (S3 console, Table buckets, Enable integration), the catalog exists: deploy with the template parameter `CreateS3TablesCatalog=false`.
+> - Lake Formation needs a few minutes after the catalog is created before it can reach the table buckets. `sl2cw apply` retries for you; with Terraform or CDK, re-run if the grant fails with `FederationSourceException`.
+> - Grants go to the subscribers' account IDs. A subscriber in the destination account itself is skipped, because Lake Formation cannot grant to the account that owns the catalog. To query from the destination account, grant `SELECT` and `DESCRIBE` on the `logs` database to your own IAM role in Lake Formation.
 
 > **Prerequisites for template 05 (Subscription Filters):** Each subscriber requires two pre-created resources before deploying this template:
 > - A **Kinesis Data Stream** (or Firehose delivery stream) owned by the subscriber to receive log events.

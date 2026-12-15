@@ -65,14 +65,14 @@ class CloudFormationGenerator(IaCGenerator):
         lines = [
             "AWSTemplateFormatVersion: '2010-09-09'",
             "Description: >-",
-            "  Organization Telemetry Rules — enables telemetry collection for each",
+            "  Organization Telemetry Rules - enables telemetry collection for each",
             "  Security Lake source type using AWS::ObservabilityAdmin::OrganizationTelemetryRule.",
             f"  Region scope: {region_desc}.",
             "",
             "Resources:",
         ]
 
-        # Deduplicate by ResourceType+TelemetryType — merge TelemetrySourceTypes when
+        # Deduplicate by ResourceType+TelemetryType - merge TelemetrySourceTypes when
         # multiple Security Lake sources map to the same CW telemetry rule.
         # Example: S3_DATA and LAMBDA_EXECUTION both map to AWS::CloudTrail data events.
         rule_map: dict[str, dict] = {}  # key: "ResourceType|TelemetryType" -> merged mapping
@@ -220,7 +220,7 @@ class CloudFormationGenerator(IaCGenerator):
             resource_count += 1
 
         if resource_count == 0:
-            lines.append("  # No telemetry rules generated — no recognized source types found.")
+            lines.append("  # No telemetry rules generated - no recognized source types found.")
             lines.append("  WaitHandle:")
             lines.append("    Type: AWS::CloudFormation::WaitConditionHandle")
             lines.append("")
@@ -241,7 +241,7 @@ class CloudFormationGenerator(IaCGenerator):
         lines = [
             "AWSTemplateFormatVersion: '2010-09-09'",
             "Description: >-",
-            "  Single Organization Centralization Rule — centralizes all telemetry data",
+            "  Single Organization Centralization Rule - centralizes all telemetry data",
             "  from all source regions to a single destination account/region.",
             "",
         ]
@@ -318,7 +318,7 @@ class CloudFormationGenerator(IaCGenerator):
                 lines.append(f"              LogGroupNamePattern: {EKS_CENTRALIZED_LOG_GROUP_NAME}")
                 lines.append("")
 
-            # S3 Tables Integration — only when LakeFormation subscribers exist
+            # S3 Tables Integration - only when LakeFormation subscribers exist
             has_lf_subs = any(sm.delivery_mechanism == "S3_TABLES" for sm in plan.subscriber_mappings)
             if has_lf_subs:
                 account_id_ref = f"'{dest_account}'" if dest_account else "!Ref DestinationAccountId"
@@ -362,7 +362,7 @@ class CloudFormationGenerator(IaCGenerator):
                 # subscribers get Athena TABLE_NOT_FOUND (table = <Name>__<Type>).
                 # DEDUPE by (Name, Type): S3_DATA + LAMBDA_EXECUTION both map to
                 # aws_cloudtrail/data, so emit that pair once. SKIP incomplete sources and
-                # sources lacking cw_data_source_name/type — SOURCE_TO_CW_DATA_SOURCE only
+                # sources lacking cw_data_source_name/type - SOURCE_TO_CW_DATA_SOURCE only
                 # contains complete sources that carry a cw_data_source_name.
                 _log_sources: list[tuple[str, str]] = []
                 _seen_ls: set[tuple[str, str]] = set()
@@ -388,12 +388,12 @@ class CloudFormationGenerator(IaCGenerator):
                 lines.append("  # NOTE: the s3tablescatalog Glue federated catalog is auto-created by the")
                 lines.append("  # S3 Tables analytics integration above (it materializes the aws-cloudwatch")
                 lines.append("  # table bucket, the s3tablescatalog federated catalog, and the logs namespace).")
-                lines.append("  # Do NOT create it via AWS::Glue::Catalog — it is system-managed and is")
+                lines.append("  # Do NOT create it via AWS::Glue::Catalog - it is system-managed and is")
                 lines.append("  # invisible to glue:GetCatalog yet blocks glue:CreateCatalog with")
                 lines.append("  # AlreadyExistsException, which fails this stack on deploy.")
                 lines.append("")
         else:
-            lines.append("  # No centralization rule generated — no source regions found.")
+            lines.append("  # No centralization rule generated - no source regions found.")
             lines.append("  WaitHandle:")
             lines.append("    Type: AWS::CloudFormation::WaitConditionHandle")
             lines.append("")
@@ -419,7 +419,7 @@ class CloudFormationGenerator(IaCGenerator):
         lines = [
             "AWSTemplateFormatVersion: '2010-09-09'",
             "Description: >-",
-            "  OCSF Telemetry Pipelines — one pipeline per unique (data_source_name, data_source_type)",
+            "  OCSF Telemetry Pipelines - one pipeline per unique (data_source_name, data_source_type)",
             "  pair. Multiple SL sources sharing the same CW data source share one pipeline.",
             "",
             "Resources:",
@@ -448,7 +448,7 @@ class CloudFormationGenerator(IaCGenerator):
             "",
         ]
 
-        # Deduplicate by (data_source_name, data_source_type) — the service enforces
+        # Deduplicate by (data_source_name, data_source_type) - the service enforces
         # at most one pipeline per this pair. E.g. S3_DATA and LAMBDA_EXECUTION both
         # map to (aws_cloudtrail, data) and must share a single pipeline.
         seen_ds: set[tuple[str, str]] = set()
@@ -533,23 +533,34 @@ class CloudFormationGenerator(IaCGenerator):
         lines = [
             "AWSTemplateFormatVersion: '2010-09-09'",
             "Description: >-",
-            "  S3 Tables query access: registers the (system-managed) s3tablescatalog table",
-            "  bucket with LakeFormation and grants SELECT+DESCRIBE to LAKEFORMATION",
-            "  subscribers.",
-            "  ",
-            "  PREREQUISITES:",
-            "  1. Deploy template 02 (S3 Tables Integration) first.",
-            "  2. Wait for CloudWatch to write data through the integration — the 'logs'",
-            "     database in the s3tablescatalog/aws-cloudwatch catalog is created only",
-            "     after data flows through the S3 Tables Integration. This may take several",
-            "     minutes after telemetry enablement (template 01) is active.",
-            "  3. Verify the database exists: run 'SHOW DATABASES IN s3tablescatalog/aws-cloudwatch'",
-            "     in Athena before deploying this template.",
+            "  S3 Tables query access: registers the S3 Tables bucket with Lake Formation and",
+            "  grants SELECT+DESCRIBE to Lake Formation subscribers. See the notes below.",
+            "",
+            "# PREREQUISITES:",
+            "# 1. Deploy template 02 (S3 Tables Integration) first.",
+            "# 2. This template registers the table buckets with Lake Formation and then creates the",
+            "#    s3tablescatalog federated catalog in the AWS Glue Data Catalog (the order matters).",
+            "#    If you already turned on the S3 Tables integration with AWS analytics services",
+            "#    (S3 console, Table buckets, Enable integration) the catalog exists: deploy with",
+            "#    CreateS3TablesCatalog=false.",
+            "# 3. Wait for CloudWatch to write data through the integration - the 'logs'",
+            "#    database in the s3tablescatalog/aws-cloudwatch catalog is created only",
+            "#    after data flows through the S3 Tables Integration. This may take several",
+            "#    minutes after telemetry enablement (template 01) is active.",
+            "# 4. Verify the database exists: run 'SHOW DATABASES IN s3tablescatalog/aws-cloudwatch'",
+            "#    in Athena before deploying this template.",
+            "# Grants are skipped for a subscriber whose account is the destination account:",
+            "# Lake Formation does not allow granting to the account that owns the catalog.",
             "",
             "Parameters:",
             "  DestinationAccountId:",
             "    Type: String",
             "    Description: The AWS account ID where centralized logs are stored.",
+            "  CreateS3TablesCatalog:",
+            "    Type: String",
+            "    Default: 'true'",
+            "    AllowedValues: ['true', 'false']",
+            "    Description: Create the s3tablescatalog federated catalog. Use false if it already exists.",
             "",
             "Resources:",
             "  # IAM role for LakeFormation to access S3 Tables",
@@ -605,25 +616,39 @@ class CloudFormationGenerator(IaCGenerator):
             "      UseServiceLinkedRole: false",
             "      WithFederation: true",
             "",
-            "  # NOTE: s3tablescatalog Glue federated catalog is auto-created by S3 Tables",
-            "  # analytics integration when the aws-cloudwatch table bucket exists.",
-            "  # Do NOT create it via AWS::Glue::Catalog — it's system-managed.",
+            "  # Federated catalog for the table buckets. It must be created after the Lake Formation",
+            "  # registration above, otherwise queries fail with a federation error.",
+            "  S3TablesCatalog:",
+            "    Type: AWS::Glue::Catalog",
+            "    Condition: CreateCatalog",
+            "    DependsOn: S3TablesLakeFormationResource",
+            "    Properties:",
+            "      Name: s3tablescatalog",
+            "      FederatedCatalog:",
+            "        Identifier: !Sub 'arn:aws:s3tables:${AWS::Region}:${AWS::AccountId}:bucket/*'",
+            "        ConnectionName: aws:s3tables",
+            "      CreateTableDefaultPermissions: []",
+            "      CreateDatabaseDefaultPermissions: []",
             "",
         ]
 
         # Generate LakeFormation permission grants per subscriber
         used_grant_ids: set[str] = set()
+        conditions: list[str] = []
         for sub in lf_subs:
             logical_id = unique_id(f"LakeFormationGrant{_safe_id(sub.subscriber_name)}", used_grant_ids)
             principal_parts = sub.principal.split(":")
             subscriber_account_id = principal_parts[4] if len(principal_parts) >= 5 else sub.principal
+            principal_literal = one_line(subscriber_account_id).replace("'", "''")
+            condition_id = f"{logical_id}Applies"
+            conditions.append(f"  {condition_id}: !Not [!Equals [!Ref DestinationAccountId, '{principal_literal}']]")
             lines.append(f"  {logical_id}:")
             lines.append(f"    # Subscriber: {one_line(sub.subscriber_name)}")
-            lines.append(f"    DependsOn: S3TablesLakeFormationResource")
+            lines.append(f"    Condition: {condition_id}")
+            lines.append(f"    DependsOn: [S3TablesLakeFormationResource, S3TablesCatalog]")
             lines.append(f"    Type: AWS::LakeFormation::Permissions")
             lines.append(f"    Properties:")
             lines.append(f"      DataLakePrincipal:")
-            principal_literal = one_line(subscriber_account_id).replace("'", "''")
             lines.append(f"        DataLakePrincipalIdentifier: '{principal_literal}'")
             lines.append(f"      Resource:")
             lines.append(f"        TableResource:")
@@ -638,6 +663,8 @@ class CloudFormationGenerator(IaCGenerator):
             lines.append(f"        - DESCRIBE")
             lines.append("")
 
+        at = lines.index("Resources:")
+        lines[at:at] = ["Conditions:", "  CreateCatalog: !Equals [!Ref CreateS3TablesCatalog, 'true']", *conditions, ""]
         content = "\n".join(lines) + "\n"
         return IaCFile(filename="04-s3-tables-and-query-access.yaml", content=content, deployment_order=4)
 

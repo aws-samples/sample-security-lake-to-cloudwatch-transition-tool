@@ -27,6 +27,10 @@ _TEMPLATES: dict[str, tuple[str, str, list[str]]] = {
 }
 
 _DATABASE_NOT_FOUND = "Database not found"
+# Lake Formation needs a minute or two after the catalog is created before it can reach the table buckets.
+_FEDERATION_NOT_READY = "FederationSourceException"
+_FEDERATION_WAIT_SECONDS = 10 * 60
+_FEDERATION_RETRY_SECONDS = 60
 _PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,30}$")
 
 
@@ -382,11 +386,17 @@ def _deploy_one(
 ) -> str:
     """Deploy one stack. Template 04 can wait for data to arrive and retry."""
     deadline = time.monotonic() + opts.wait_for_data_minutes * 60
+    federation_deadline = time.monotonic() + _FEDERATION_WAIT_SECONDS
     while True:
         info = deployer.create_change_set(spec)
         try:
             return deployer.execute(spec, info)
         except StackError as exc:
+            if spec.key == "04" and _FEDERATION_NOT_READY in str(exc) and time.monotonic() < federation_deadline:
+                echo("  Lake Formation cannot reach the table buckets yet (this settles within a few minutes). Retrying in 1 minute...")
+                _remove_failed(deployer, spec)
+                sleep(_FEDERATION_RETRY_SECONDS)
+                continue
             database_missing = spec.key == "04" and _DATABASE_NOT_FOUND in str(exc)
             if not database_missing:
                 raise

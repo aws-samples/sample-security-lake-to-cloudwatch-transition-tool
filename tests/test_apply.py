@@ -593,3 +593,30 @@ def test_internal_scope_mismatch_never_deploys(monkeypatch):
     code, out = _run(_opts(apply=True, confirm_account=ACCOUNT), cfn)
     assert code == 2 and "scope in the plan does not match" in out
     assert not cfn.change_sets
+
+
+def test_template_04_retries_while_lake_formation_federation_settles():
+    cfn = FakeCfn()
+    cfn.fail_create["sl2cw-s3-tables-access"] = ["The security token included in the request is invalid. (Error Code: FederationSourceException)"]
+    code, out = _run(_opts(apply=True, confirm_account=ACCOUNT, only=["04"]), cfn, report=_report(with_lf=True))
+    assert code == 0, out
+    assert "cannot reach the table buckets yet" in out
+    assert cfn.executed.count("sl2cw-s3-tables-access") == 2
+
+
+def test_federation_retry_gives_up_after_a_few_minutes(monkeypatch):
+    cfn = FakeCfn()
+    cfn.fail_create["sl2cw-s3-tables-access"] = ["FederationSourceException"] * 50
+    clock = {"t": 1000.0}
+    monkeypatch.setattr("sl2cw.apply.runner.time.monotonic", lambda: clock["t"])
+    out: list[str] = []
+    code = run_apply(
+        _opts(apply=True, confirm_account=ACCOUNT, only=["04"]),
+        echo=out.append,
+        prompt=lambda _p: "",
+        session_factory=lambda: FakeSession(cfn),
+        discover=lambda o, e: _report(with_lf=True),
+        sleep=lambda s: clock.__setitem__("t", clock["t"] + s),
+    )
+    assert code == 1
+    assert 3 <= cfn.executed.count("sl2cw-s3-tables-access") <= 7  # about five minutes of one-minute retries
