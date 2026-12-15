@@ -47,7 +47,7 @@ export default function App() {
             </svg>
             <h1 className="text-xl font-semibold text-white tracking-tight">
               sl2cw
-              <span className="text-white/60 font-normal ml-2">Security Lake → CloudWatch IaC Generator</span>
+              <span className="text-white/60 font-normal ml-2">CloudWatch IaC generator for Security Lake users</span>
             </h1>
             <div className="ml-auto">
               <button
