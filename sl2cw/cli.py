@@ -14,7 +14,7 @@ import typer
 
 app = typer.Typer(
     name="sl2cw",
-    help="Generate CloudWatch Logs IaC from an existing Amazon Security Lake configuration",
+    help="Generate, and optionally deploy, CloudWatch Logs configuration from an existing Amazon Security Lake setup",
     add_completion=False,
     invoke_without_command=True,
 )
@@ -200,6 +200,69 @@ def main(
         port=port,
         log_level="info",
     )
+
+
+# ---------------------------------------------------------------------------
+# apply and destroy commands: deploy from the CloudWatch delegated administrator
+# ---------------------------------------------------------------------------
+
+
+def _apply_options(**kw):
+    from sl2cw.apply.runner import ApplyOptions, parse_subscriber_args
+
+    subs = parse_subscriber_args(kw.pop("subscriber", []) or [])
+    only = kw.pop("only", None)
+    return ApplyOptions(only=[x.strip() for x in only.split(",") if x.strip()] if only else None, subscribers=subs, **kw)
+
+
+@app.command("apply")
+def apply_cmd(
+    profile: Optional[str] = typer.Option(None, "--profile", help="AWS named profile."),
+    region: Optional[str] = typer.Option(None, "--region", help="Region to deploy to. This is also the centralization destination region."),
+    scope: Optional[str] = typer.Option(None, "--scope", help="Limit the rules, for example \"AccountId = '123456789012'\"."),
+    whole_organization: bool = typer.Option(False, "--whole-organization", help="Apply the rules to every account in the organization."),
+    ocsf_version: Optional[OCSFVersionChoice] = typer.Option(None, "--ocsf-version", help="Add OCSF pipelines (v1.5)."),
+    do_apply: bool = typer.Option(False, "--apply", help="Create or update the stacks. Without this, only a preview is shown."),
+    confirm_account: Optional[str] = typer.Option(None, "--confirm-account", help="Account ID to confirm with --apply (for non-interactive use)."),
+    only: Optional[str] = typer.Option(None, "--only", help="Comma-separated template numbers to deploy, for example 01,02."),
+    subscriber: Optional[list[str]] = typer.Option(None, "--subscriber", help="NAME=DESTINATION_ARN,ROLE_ARN for a Kinesis subscriber (template 05). Repeatable."),
+    wait_for_data_minutes: int = typer.Option(0, "--wait-for-data-minutes", help="For template 04, retry for this long while the logs database does not exist yet."),
+    allow_incomplete: bool = typer.Option(False, "--allow-incomplete", help="Continue even if discovery was incomplete."),
+    stack_prefix: str = typer.Option("sl2cw", "--stack-prefix", help="Prefix for the CloudFormation stack names."),
+) -> None:
+    """Preview, then deploy, the CloudWatch configuration from the delegated administrator account.
+
+    Run this from the account that is the CloudWatch delegated administrator for the organization
+    and the Security Lake delegated administrator. Without --apply it only previews.
+    """
+    from sl2cw.apply.runner import run_apply
+
+    try:
+        opts = _apply_options(
+            profile=profile, region=region, scope=scope, whole_organization=whole_organization,
+            ocsf_version=ocsf_version.value if ocsf_version else None, apply=do_apply, confirm_account=confirm_account,
+            only=only, subscriber=subscriber, wait_for_data_minutes=wait_for_data_minutes,
+            allow_incomplete=allow_incomplete, stack_prefix=stack_prefix,
+        )
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2)
+    raise typer.Exit(code=run_apply(opts, echo=typer.echo, prompt=typer.prompt))
+
+
+@app.command("destroy")
+def destroy_cmd(
+    profile: Optional[str] = typer.Option(None, "--profile", help="AWS named profile."),
+    region: Optional[str] = typer.Option(None, "--region", help="Region the stacks were deployed to."),
+    do_apply: bool = typer.Option(False, "--apply", help="Delete the stacks. Without this, only a preview is shown."),
+    confirm_account: Optional[str] = typer.Option(None, "--confirm-account", help="Account ID to confirm with --apply."),
+    stack_prefix: str = typer.Option("sl2cw", "--stack-prefix", help="Prefix of the CloudFormation stacks to remove."),
+) -> None:
+    """Remove the stacks created by 'sl2cw apply'. Security Lake is not touched."""
+    from sl2cw.apply.runner import ApplyOptions, run_destroy
+
+    opts = ApplyOptions(profile=profile, region=region, apply=do_apply, confirm_account=confirm_account, stack_prefix=stack_prefix)
+    raise typer.Exit(code=run_destroy(opts, echo=typer.echo, prompt=typer.prompt))
 
 
 # ---------------------------------------------------------------------------
