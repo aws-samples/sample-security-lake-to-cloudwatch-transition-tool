@@ -7,6 +7,7 @@ from typing import Optional
 from sl2cw.generators.base import IaCGenerator
 from sl2cw.generators.sanitize import ts_safe, safe_resource_name
 from sl2cw.planning.models import IaCFile, GenerationPlan, TelemetryRegionScope
+from sl2cw.data_sources import SOURCE_TO_CW_DATA_SOURCE as _SOURCE_TO_CW
 from sl2cw.generators.serialize import to_ts
 from sl2cw.generators.telemetry_rules import build_telemetry_rules
 
@@ -72,6 +73,7 @@ class CDKGenerator(IaCGenerator):
         lines = [
             "import * as cdk from 'aws-cdk-lib';",
             "import * as observabilityadmin from 'aws-cdk-lib/aws-observabilityadmin';",
+            "import * as iam from 'aws-cdk-lib/aws-iam';",
             "import { Construct } from 'constructs';",
             "",
         ]
@@ -141,6 +143,39 @@ class CDKGenerator(IaCGenerator):
                         "          },",
                     ],
                 ))
+            if any(sm.delivery_mechanism == "S3_TABLES" for sm in plan.subscriber_mappings):
+                log_sources: list[dict] = []
+                seen: set[tuple[str, str]] = set()
+                for sm in plan.source_mappings:
+                    cw = _SOURCE_TO_CW.get(sm.source_name)
+                    if not cw or not cw.get("name") or not cw.get("type"):
+                        continue
+                    key = (cw["name"], cw["type"])
+                    if key not in seen:
+                        seen.add(key)
+                        log_sources.append({"Name": cw["name"], "Type": cw["type"]})
+                lines.extend([
+                    "    // S3 Tables integration for Lake Formation subscribers.",
+                    "    const s3TableRole = new iam.Role(this, 'S3TableIntegrationRole', {",
+                    f"      assumedBy: new iam.ServicePrincipal('logs.amazonaws.com', {{ conditions: {{ StringEquals: {{ 'aws:SourceAccount': {acct} }} }} }}),",
+                    "      inlinePolicies: {",
+                    "        S3TableWrite: new iam.PolicyDocument({",
+                    "          statements: [new iam.PolicyStatement({",
+                    "            actions: ['logs:integrateWithS3Table'],",
+                    f"            resources: [`arn:aws:logs:${{cdk.Aws.REGION}}:${{{acct}}}:log-group:*`],",
+                    f"            conditions: {{ StringEquals: {{ 'aws:ResourceAccount': {acct} }} }},",
+                    "          })],",
+                    "        }),",
+                    "      },",
+                    "    });",
+                    "",
+                    "    new observabilityadmin.CfnS3TableIntegration(this, 'S3TableIntegration', {",
+                    "      encryption: { sseAlgorithm: 'AES256' },",
+                    "      roleArn: s3TableRole.roleArn,",
+                    f"      logSources: {to_ts(log_sources, 3)},",
+                    "    });",
+                    "",
+                ])
         else:
             lines.append("    // No centralization rule generated: no source regions found.")
             lines.append("")
@@ -152,87 +187,103 @@ class CDKGenerator(IaCGenerator):
         content = "\n".join(lines)
         return IaCFile(filename="02-centralization-rules.ts", content=content, deployment_order=2)
 
+    # OCSF pipelines and Lake Formation query access are included from the CloudFormation
+    # templates shipped next to the .ts files (CfnInclude), so they match the CloudFormation
+    # output exactly.
+
+    def generate_all(self, plan: GenerationPlan) -> list[IaCFile]:
+        files = super().generate_all(plan)
+        files.extend(self._companion_templates(plan))
+        return files
+
+    def _companion_templates(self, plan: GenerationPlan) -> list[IaCFile]:
+        from sl2cw.generators.cloudformation import CloudFormationGenerator
+
+        cfn = CloudFormationGenerator()
+        out: list[IaCFile] = []
+        ocsf = cfn.generate_ocsf_transformers(plan)
+        if ocsf:
+            out.append(IaCFile(filename="03-ocsf-transformers.cfn.yaml", content=ocsf.content, deployment_order=3))
+        lf = cfn.generate_s3_tables_query_access(plan)
+        if lf:
+            out.append(IaCFile(filename="04-s3-tables-and-query-access.cfn.yaml", content=lf.content, deployment_order=4))
+        return out
+
     def generate_ocsf_transformers(self, plan: GenerationPlan) -> Optional[IaCFile]:
-        ocsf_sources = []
-        for sm in plan.source_mappings:
-            version = plan.options.ocsf_per_source.get(sm.source_name)
-            if not version and plan.options.ocsf_version:
-                version = plan.options.ocsf_version.value
-            if version:
-                ocsf_sources.append((sm, version.replace("v", "")))
+        from sl2cw.generators.cloudformation import CloudFormationGenerator
 
-        if not ocsf_sources:
+        if CloudFormationGenerator().generate_ocsf_transformers(plan) is None:
             return None
-
         lines = [
             "import * as cdk from 'aws-cdk-lib';",
-            "import * as observabilityadmin from 'aws-cdk-lib/aws-observabilityadmin';",
+            "import * as cfninc from 'aws-cdk-lib/cloudformation-include';",
+            "import * as path from 'path';",
             "import { Construct } from 'constructs';",
             "",
-            "interface OCSFProps extends cdk.StackProps {",
-            "  pipelineRoleArn: string;",
-            "}",
-            "",
+            "// OCSF telemetry pipelines, included from the CloudFormation template shipped next to",
+            "// this file. Deploy after 02-centralization-rules.",
             "export class OCSFPipelinesStack extends cdk.Stack {",
-            "  constructor(scope: Construct, id: string, props: OCSFProps) {",
+            "  constructor(scope: Construct, id: string, props?: cdk.StackProps) {",
             "    super(scope, id, props);",
             "",
+            "    new cfninc.CfnInclude(this, 'OcsfPipelines', {",
+            "      templateFile: path.join(__dirname, '03-ocsf-transformers.cfn.yaml'),",
+            "    });",
+            "  }",
+            "}",
+            "",
         ]
-
-        seen: set[str] = set()
-        for sm, version_num in ocsf_sources:
-            if sm.source_name in seen:
-                continue
-            seen.add(sm.source_name)
-            var_name = f"ocsf{_safe_id(sm.source_name)}"
-            pipeline_name = f"sl2cw-ocsf-{sm.source_name.lower().replace('_', '-')}"
-            source_key = sm.source_name.lower().replace("_", "-")
-
-            # Build the pipeline YAML as a multi-line template literal (backtick string)
-            # Real newlines are preserved in TypeScript template literals
-            body_lines = [
-                "pipeline:",
-                "  source:",
-                "    cloudwatch_logs:",
-                "      log_event_metadata:",
-                f'        data_source_name: "{source_key}"',
-                '        data_source_type: "default"',
-                "      aws:",
-                "        sts_role_arn: ${props.pipelineRoleArn}",
-                "  processor:",
-                "    - ocsf:",
-                f'        version: "{version_num}"',
-                f'        mapping_version: "{version_num}.0"',
-                "        schema:",
-                f"          {source_key}:",
-                "  sink:",
-                "    - cloudwatch_logs:",
-                '        log_group: "@original"',
-            ]
-
-            lines.append(f"    new observabilityadmin.CfnTelemetryPipelines(this, '{var_name}', {{")
-            lines.append(f"      name: '{pipeline_name}',")
-            lines.append(f"      configuration: {{")
-            lines.append(f"        body: `")
-            for bl in body_lines:
-                lines.append(bl)
-            lines.append(f"`,")
-            lines.append(f"      }},")
-            lines.append(f"    }});")
-            lines.append("")
-
-        lines.append("  }")
-        lines.append("}")
-        lines.append("")
-
-        content = "\n".join(lines)
-        return IaCFile(filename="03-ocsf-transformers.ts", content=content, deployment_order=3)
+        return IaCFile(filename="03-ocsf-transformers.ts", content="\n".join(lines), deployment_order=3)
 
     def generate_s3_tables_query_access(self, plan: GenerationPlan) -> Optional[IaCFile]:
-        # Lake Formation query access for S3 Tables (the S3 Tables integration, the
-        # Lake Formation registration with federation, and per-subscriber grants) is
-        # only generated for CloudFormation. Returning None avoids an empty stack.
-        return None
+        from sl2cw.generators.cloudformation import CloudFormationGenerator
+
+        if CloudFormationGenerator().generate_s3_tables_query_access(plan) is None:
+            return None
+        dest_account = plan.options.destination_account_id
+        acct = f"'{ts_safe(dest_account)}'" if dest_account else "props.destinationAccountId"
+        lines = [
+            "import * as cdk from 'aws-cdk-lib';",
+            "import * as cfninc from 'aws-cdk-lib/cloudformation-include';",
+            "import * as path from 'path';",
+            "import { Construct } from 'constructs';",
+            "",
+        ]
+        if dest_account:
+            lines.extend([
+                "// Lake Formation query access for S3 Tables, included from the CloudFormation template",
+                "// shipped next to this file. Deploy only after log data has flowed through the S3 Tables",
+                "// integration in 02-centralization-rules: the 'logs' database it grants on does not exist",
+                "// until then. Lake Formation permission version 4 or higher is required.",
+                "export class S3TablesQueryAccessStack extends cdk.Stack {",
+                "  constructor(scope: Construct, id: string, props?: cdk.StackProps) {",
+                "    super(scope, id, props);",
+            ])
+        else:
+            lines.extend([
+                "interface S3TablesQueryAccessProps extends cdk.StackProps {",
+                "  destinationAccountId: string;",
+                "}",
+                "",
+                "// Lake Formation query access for S3 Tables, included from the CloudFormation template",
+                "// shipped next to this file. Deploy only after log data has flowed through the S3 Tables",
+                "// integration in 02-centralization-rules: the 'logs' database it grants on does not exist",
+                "// until then. Lake Formation permission version 4 or higher is required.",
+                "export class S3TablesQueryAccessStack extends cdk.Stack {",
+                "  constructor(scope: Construct, id: string, props: S3TablesQueryAccessProps) {",
+                "    super(scope, id, props);",
+            ])
+        lines.extend([
+            "",
+            "    new cfninc.CfnInclude(this, 'S3TablesQueryAccess', {",
+            "      templateFile: path.join(__dirname, '04-s3-tables-and-query-access.cfn.yaml'),",
+            f"      parameters: {{ DestinationAccountId: {acct} }},",
+            "    });",
+            "  }",
+            "}",
+            "",
+        ])
+        return IaCFile(filename="04-s3-tables-and-query-access.ts", content="\n".join(lines), deployment_order=4)
 
     def generate_subscription_filters(self, plan: GenerationPlan) -> Optional[IaCFile]:
         kinesis_subs = [sm for sm in plan.subscriber_mappings if sm.delivery_mechanism in ("KINESIS_STREAMS", "KINESIS_FIREHOSE")]

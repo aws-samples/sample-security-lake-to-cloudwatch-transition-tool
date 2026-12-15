@@ -134,6 +134,7 @@ export interface PlanOptions {
   telemetry_region_scope: TelemetryRegionScope
   telemetry_selected_regions: string[]
   custom_source_mapping: Record<string, string>  // SL custom source name -> CW pipeline source connector
+  scope?: string | null  // optional org scope for telemetry and centralization rules
 }
 
 export interface PlanWarning {

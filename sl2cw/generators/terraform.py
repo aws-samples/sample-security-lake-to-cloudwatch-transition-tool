@@ -46,12 +46,6 @@ class TerraformGenerator(IaCGenerator):
             '',
         ]
 
-        if plan.options.ocsf_version or any(plan.options.ocsf_per_source.values()):
-            lines[1:1] = [
-                '# NOTE: OCSF transformation was requested, but the awscc provider has no',
-                '# telemetry pipelines resource. Generate the CloudFormation output to get',
-                '# 03-ocsf-transformers.yaml, or deploy it with aws_cloudformation_stack.',
-            ]
         for rule in build_telemetry_rules(plan):
             res_name = f"telemetry_{_safe_id(rule['primary_source'])}"
             body: dict = {
@@ -213,19 +207,74 @@ class TerraformGenerator(IaCGenerator):
         content = "\n".join(lines) + "\n"
         return IaCFile(filename="02-centralization-rules.tf", content=content, deployment_order=2)
 
+    # OCSF pipelines and Lake Formation query access have no Terraform provider
+    # resource (the awscc provider has no telemetry pipelines resource, and the
+    # Lake Formation registration for the system-managed S3 Tables catalog is only
+    # modeled in CloudFormation). They are deployed with aws_cloudformation_stack
+    # from the CloudFormation templates, which are shipped next to the .tf files.
+
+    def generate_all(self, plan: GenerationPlan) -> list[IaCFile]:
+        files = super().generate_all(plan)
+        files.extend(self._companion_templates(plan))
+        return files
+
+    def _companion_templates(self, plan: GenerationPlan) -> list[IaCFile]:
+        from sl2cw.generators.cloudformation import CloudFormationGenerator
+
+        cfn = CloudFormationGenerator()
+        out: list[IaCFile] = []
+        ocsf = cfn.generate_ocsf_transformers(plan)
+        if ocsf:
+            out.append(IaCFile(filename="03-ocsf-transformers.cfn.yaml", content=ocsf.content, deployment_order=3))
+        lf = cfn.generate_s3_tables_query_access(plan)
+        if lf:
+            out.append(IaCFile(filename="04-s3-tables-and-query-access.cfn.yaml", content=lf.content, deployment_order=4))
+        return out
+
     def generate_ocsf_transformers(self, plan: GenerationPlan) -> Optional[IaCFile]:
-        # The awscc provider has no telemetry pipelines resource, so OCSF pipelines
-        # cannot be expressed in Terraform today. Use the CloudFormation output
-        # (03-ocsf-transformers.yaml), for example through an aws_cloudformation_stack
-        # resource, until the provider adds the resource type.
-        return None
+        from sl2cw.generators.cloudformation import CloudFormationGenerator
+
+        if CloudFormationGenerator().generate_ocsf_transformers(plan) is None:
+            return None
+        deps = ""
+        if sorted({sm.region for sm in plan.source_mappings}):
+            deps = '  depends_on    = [awscc_observabilityadmin_organization_centralization_rule.centralize_all]\n'
+        content = (
+            '# OCSF telemetry pipelines, deployed from the CloudFormation template shipped next to\n'
+            '# this file (the awscc provider has no telemetry pipelines resource).\n'
+            'resource "aws_cloudformation_stack" "ocsf_pipelines" {\n'
+            '  name          = "sl2cw-ocsf-pipelines"\n'
+            '  capabilities  = ["CAPABILITY_IAM"]\n'
+            '  template_body = file("${path.module}/03-ocsf-transformers.cfn.yaml")\n'
+            f'{deps}'
+            '}\n'
+        )
+        return IaCFile(filename="03-ocsf-transformers.tf", content=content, deployment_order=3)
 
     def generate_s3_tables_query_access(self, plan: GenerationPlan) -> Optional[IaCFile]:
-        # Lake Formation query access for S3 Tables (registering the system-managed
-        # s3tablescatalog with federation and granting per-subscriber access) is only
-        # generated for CloudFormation. Returning None here avoids emitting stub
-        # resources that do not create working access.
-        return None
+        from sl2cw.generators.cloudformation import CloudFormationGenerator
+
+        if CloudFormationGenerator().generate_s3_tables_query_access(plan) is None:
+            return None
+        dest_account = plan.options.destination_account_id
+        acct = f'"{hcl_safe(dest_account)}"' if dest_account else "var.destination_account_id"
+        content = (
+            '# Lake Formation query access for S3 Tables, deployed from the CloudFormation template\n'
+            '# shipped next to this file. Deploy it only after log data has flowed through the\n'
+            '# S3 Tables integration in 02-centralization-rules.tf: the "logs" database it grants on\n'
+            '# does not exist until then, and the first apply will fail with "Database not found".\n'
+            '# Lake Formation permission version 4 or higher is required.\n'
+            'resource "aws_cloudformation_stack" "s3_tables_query_access" {\n'
+            '  name          = "sl2cw-s3-tables-query-access"\n'
+            '  capabilities  = ["CAPABILITY_NAMED_IAM"]\n'
+            '  template_body = file("${path.module}/04-s3-tables-and-query-access.cfn.yaml")\n'
+            '  parameters = {\n'
+            f'    DestinationAccountId = {acct}\n'
+            '  }\n'
+            '  depends_on = [awscc_observabilityadmin_s3_table_integration.this]\n'
+            '}\n'
+        )
+        return IaCFile(filename="04-s3-tables-and-query-access.tf", content=content, deployment_order=4)
 
     def generate_subscription_filters(self, plan: GenerationPlan) -> Optional[IaCFile]:
         kinesis_subs = [sm for sm in plan.subscriber_mappings if sm.delivery_mechanism in ("KINESIS_STREAMS", "KINESIS_FIREHOSE")]
