@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sl2cw"
 version = "0.1.0"
-description = "Generate CloudWatch Logs IaC from an existing Amazon Security Lake configuration"
+description = "Generate and deploy CloudWatch Logs configuration from an existing Amazon Security Lake setup"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

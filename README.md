@@ -4,7 +4,7 @@ Amazon Security Lake continues to be available. This sample is for customers who
 
 Running both at once means you pay ingestion on both services during the overlap. Start with a limited scope (see `--scope`), validate the data and your downstream consumers, then expand.
 
-The tool is strictly **read-only** during discovery and never creates, modifies, or deletes any resources in your AWS environment.
+Discovery, planning and file generation are strictly **read-only** and never create, modify, or delete any resources in your AWS environment. The only commands that change anything are `sl2cw apply --apply` and `sl2cw destroy --apply`, described below.
 
 > **Scope:** sl2cw supports **AWS-native log sources** (VPC Flow Logs, CloudTrail management and data events, Route 53, EKS Audit, WAF, Security Hub, NLB, CloudFront, EC2). Custom log sources added to Security Lake are detected during discovery but are not supported for IaC generation.
 
@@ -113,6 +113,48 @@ sl2cw check-updates --auto-add
 **Exit codes:** `0` if mappings are current, `1` on fetch failure, `2` if new sources were found.
 
 ---
+
+## Deploying from the delegated administrator account
+
+`sl2cw apply` can create the CloudWatch configuration for you. Run it from the account that is both the CloudWatch delegated administrator for your organization and the Security Lake delegated administrator. It deploys the CloudFormation templates as stacks (`sl2cw-telemetry`, `sl2cw-centralization`, `sl2cw-ocsf-pipelines`, `sl2cw-s3-tables-access`, `sl2cw-subscription-filters`), so you get change sets, stack events and rollback. Terraform and CDK users keep deploying their own output.
+
+**Prerequisites (set up once, by your organization administrator):**
+1. In the organization management account, turn on CloudWatch telemetry configuration (CloudWatch console, Settings, Telemetry config), or run `aws observabilityadmin start-telemetry-evaluation-for-organization`. This enables trusted access and starts resource discovery. It can take a couple of minutes to show as running, and the first attempt can fail while service-linked roles are created, so run it again if so.
+2. Register the account you will run from as a delegated administrator for `observabilityadmin.amazonaws.com`.
+3. Run sl2cw with credentials for that account. `sl2cw apply` checks both prerequisites first and stops with an explanation if either is missing.
+
+**Preview first.** Without `--apply` the command only previews: it runs discovery (read-only), builds the templates, creates a change set for each stack, prints what would change, and removes the change sets. You must say where the rules apply, either `--scope "AccountId = '123456789012'"` for one account (recommended for a first deployment) or `--whole-organization`.
+
+```bash
+# Preview
+sl2cw apply --profile security-admin --region us-east-1 --scope "AccountId = '123456789012'"
+
+# Deploy. --confirm-account must equal the account you are running from (or type it when prompted)
+sl2cw apply --profile security-admin --region us-east-1 --scope "AccountId = '123456789012'" \
+  --apply --confirm-account 111122223333
+
+# Remove what sl2cw created (preview, then --apply). Security Lake is not touched.
+sl2cw destroy --profile security-admin --region us-east-1
+sl2cw destroy --profile security-admin --region us-east-1 --apply --confirm-account 111122223333
+```
+
+| Option | Meaning |
+|---|---|
+| `--region` | Region to deploy to. It is also the centralization destination region |
+| `--ocsf-version v1.5` | Also deploy OCSF pipelines |
+| `--only 01,02` | Deploy only some templates |
+| `--subscriber NAME=DEST_ARN,ROLE_ARN` | Kinesis stream and IAM role for a subscriber, needed for template 05. Repeat for each subscriber. Without it, template 05 is skipped |
+| `--wait-for-data-minutes N` | For template 04, retry for up to N minutes while the `logs` database does not exist yet |
+| `--allow-incomplete` | Continue even if discovery was incomplete (not recommended) |
+
+**Things to know**
+- Deployment happens in template order and stops at the first failure. Re-running is safe; stacks with no changes are left alone.
+- Template 04 (Lake Formation access) fails with "Database not found" until log data has flowed through the S3 Tables integration. Deploy 01 and 02 first, wait for data, then run again with `--only 04` or `--wait-for-data-minutes`.
+- Changing the scope of rules that are already deployed to many regions can take several minutes and may time out in CloudFormation. Choose the scope before the first deployment.
+- `sl2cw destroy` deletes the stacks. Resources the rules created, such as VPC flow logs and the log groups that received data, are not deleted and must be removed separately.
+- This does not copy existing Security Lake data into CloudWatch, does not turn Security Lake off, and does not re-point downstream consumers such as a SIEM. Both services run in parallel, and you pay ingestion on both until you decide what to turn off.
+- The web UI only generates files. Use the command line to apply.
+- `sl2cw apply` was tested with an administrator role. The permissions it needs are those of the resources in the templates (CloudFormation, ObservabilityAdmin, IAM, Lake Formation, CloudWatch Logs) plus the discovery permissions below; a least-privilege policy has not been validated.
 
 ## Required IAM Permissions
 
