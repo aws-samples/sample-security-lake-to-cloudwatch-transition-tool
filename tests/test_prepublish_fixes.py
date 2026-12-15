@@ -300,3 +300,38 @@ def test_terraform_references_always_resolve():
             for ref in referenced:
                 if ref[0] in {"awscc_observabilityadmin_organization_centralization_rule", "awscc_observabilityadmin_s3_table_integration", "aws_iam_role"}:
                     assert ref in declared, (lf, dest, bool(sources), ref)
+
+
+def test_cloudformation_templates_are_ascii_only():
+    # CloudFormation stores non-ASCII characters as "?" in the template it returns, which makes
+    # Terraform (aws_cloudformation_stack) show a permanent diff on the next plan.
+    gen = CloudFormationGenerator()
+    plan = _plan(with_lf_subscriber=True)
+    files = [
+        gen.generate_telemetry_enablement(plan),
+        gen.generate_centralization_rules(plan),
+        gen.generate_ocsf_transformers(plan),
+        gen.generate_s3_tables_query_access(plan),
+        gen.generate_subscription_filters(plan),
+    ]
+    produced = [f for f in files if f is not None]
+    assert len(produced) >= 3
+    for f in produced:
+        assert f.content.isascii(), f"{f.filename} contains non-ASCII characters"
+
+
+def test_terraform_s3_table_integration_waits_for_its_role_policy():
+    plan = _plan(with_lf_subscriber=True)
+    tf = TerraformGenerator().generate_centralization_rules(plan).content
+    assert "depends_on = [aws_iam_role_policy.s3_table_integration]" in tf
+
+
+def test_s3_tables_template_fits_cloudformation_limits_and_skips_own_account_grants():
+    plan = _plan(with_lf_subscriber=True)
+    content = CloudFormationGenerator().generate_s3_tables_query_access(plan).content
+    parsed = _load_cfn_yaml(content)
+    assert len(parsed["Description"]) <= 1024
+    grants = {k: v for k, v in parsed["Resources"].items() if v["Type"] == "AWS::LakeFormation::Permissions"}
+    assert grants
+    for logical_id, res in grants.items():
+        assert res["Condition"] in parsed["Conditions"]

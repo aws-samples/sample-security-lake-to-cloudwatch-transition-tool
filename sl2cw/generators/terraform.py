@@ -195,6 +195,7 @@ class TerraformGenerator(IaCGenerator):
                     'resource "awscc_observabilityadmin_s3_table_integration" "this" {',
                     '  encryption = { sse_algorithm = "AES256" }',
                     '  role_arn   = aws_iam_role.s3_table_integration.arn',
+                    '  depends_on = [aws_iam_role_policy.s3_table_integration]',
                 ])
                 if log_sources:
                     items = ", ".join(f'{{ name = "{hcl_safe(n)}", type = "{hcl_safe(t)}" }}' for n, t in log_sources)
