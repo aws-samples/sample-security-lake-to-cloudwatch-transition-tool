@@ -35,22 +35,42 @@ def _err(code: str, msg: str = "boom") -> ClientError:
 
 
 class FakeCfn:
-    """A tiny CloudFormation: change sets, stacks, events, and scripted failures."""
+    """A tiny CloudFormation: change sets, stacks, tags, events, and scripted failures."""
 
     def __init__(self) -> None:
         self.stacks: dict[str, str] = {}
-        self.change_sets: dict[tuple[str, str], dict] = {}
+        self.tags: dict[str, list] = {}
+        self.change_sets: dict[str, dict] = {}  # id -> request
         self.executed: list[str] = []
         self.deleted: list[str] = []
         self.created_params: dict[str, dict] = {}
-        self.fail_create: dict[str, list[str]] = {}  # stack -> list of failure reasons (one per attempt)
+        self.fail_create: dict[str, list[str]] = {}  # stack -> failure reasons, one per attempt
         self.no_changes: set[str] = set()
         self.events: dict[str, list[dict]] = {}
+        self.raise_on: dict[str, Exception] = {}  # operation name -> exception to raise
+        self.stale_polls: dict[str, int] = {}  # stack -> polls that still show the old status after execute
+        self._pending_stale: dict[str, tuple[int, str]] = {}
+        self._executed_ids: dict[str, str] = {}  # change set id -> EXECUTE_COMPLETE | EXECUTE_FAILED
+
+    def seed(self, name: str, status: str, owned: bool = True) -> None:
+        self.stacks[name] = status
+        self.tags[name] = [{"Key": "created-by", "Value": "sl2cw"}] if owned else []
+
+    def _maybe_raise(self, op: str) -> None:
+        if op in self.raise_on:
+            raise self.raise_on[op]
 
     def describe_stacks(self, StackName: str):
+        self._maybe_raise("describe_stacks")
         if StackName not in self.stacks:
-            raise _err("ValidationError", f"Stack {StackName} does not exist")
-        return {"Stacks": [{"StackStatus": self.stacks[StackName]}]}
+            raise _err("ValidationError", f"Stack with id {StackName} does not exist")
+        status = self.stacks[StackName]
+        if StackName in self._pending_stale:
+            left, old = self._pending_stale[StackName]
+            if left > 0:
+                self._pending_stale[StackName] = (left - 1, old)
+                status = old
+        return {"Stacks": [{"StackStatus": status, "Tags": self.tags.get(StackName, [])}]}
 
     def validate_template(self, TemplateBody: str):
         import re
@@ -58,37 +78,62 @@ class FakeCfn:
         return {"Parameters": [{"ParameterKey": m} for m in re.findall(r"^  ((?:DestinationArn|RoleArn|DestinationAccountId|DestinationRegion)\w*):", TemplateBody, re.M)]}
 
     def create_change_set(self, **kw):
+        self._maybe_raise("create_change_set")
         name, stack = kw["ChangeSetName"], kw["StackName"]
-        if kw["ChangeSetType"] == "CREATE":
+        if kw["ChangeSetType"] == "CREATE" and stack not in self.stacks:
             self.stacks[stack] = "REVIEW_IN_PROGRESS"
-        self.change_sets[(stack, name)] = kw
+            self.tags[stack] = list(kw.get("Tags", []))
+        csid = f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:changeSet/{name}/abc"
+        self.change_sets[csid] = kw
         self.created_params[stack] = {p["ParameterKey"]: p["ParameterValue"] for p in kw["Parameters"]}
+        return {"Id": csid, "StackId": f"arn:stack/{stack}"}
 
-    def describe_change_set(self, StackName: str, ChangeSetName: str):
-        kw = self.change_sets[(StackName, ChangeSetName)]
-        if StackName in self.no_changes and kw["ChangeSetType"] == "UPDATE":
+    def describe_change_set(self, ChangeSetName: str, StackName: Optional[str] = None):
+        self._maybe_raise("describe_change_set")
+        if ChangeSetName not in self.change_sets:
+            raise _err("ChangeSetNotFound", f"ChangeSet [{ChangeSetName}] does not exist")
+        kw = self.change_sets[ChangeSetName]
+        stack = kw["StackName"]
+        if ChangeSetName in self._executed_ids:
+            if self._pending_stale.get(stack, (0, ""))[0] > 0:  # still running: the stack has not caught up yet
+                return {"Status": "CREATE_COMPLETE", "ExecutionStatus": "EXECUTE_IN_PROGRESS", "Changes": []}
+            return {"Status": "CREATE_COMPLETE", "ExecutionStatus": self._executed_ids[ChangeSetName], "Changes": []}
+        if stack in self.no_changes and kw["ChangeSetType"] == "UPDATE":
             return {"Status": "FAILED", "StatusReason": "The submitted information didn't contain changes."}
-        return {"Status": "CREATE_COMPLETE", "Changes": [{"ResourceChange": {"Action": "Add", "LogicalResourceId": "Thing", "ResourceType": "AWS::X::Y"}}]}
+        return {
+            "Status": "CREATE_COMPLETE",
+            "ExecutionStatus": "AVAILABLE",
+            "Changes": [{"ResourceChange": {"Action": "Add", "LogicalResourceId": "Thing", "ResourceType": "AWS::X::Y"}}],
+        }
 
-    def delete_change_set(self, StackName: str, ChangeSetName: str):
-        self.change_sets.pop((StackName, ChangeSetName), None)
+    def delete_change_set(self, ChangeSetName: str, StackName: Optional[str] = None):
+        self.change_sets.pop(ChangeSetName, None)
 
-    def execute_change_set(self, StackName: str, ChangeSetName: str):
-        self.executed.append(StackName)
-        reasons = self.fail_create.get(StackName)
+    def execute_change_set(self, ChangeSetName: str, StackName: Optional[str] = None):
+        self._maybe_raise("execute_change_set")
+        stack = self.change_sets[ChangeSetName]["StackName"]
+        self.executed.append(stack)
+        old = self.stacks.get(stack, "")
+        reasons = self.fail_create.get(stack)
         if reasons:
             reason = reasons.pop(0)
-            self.stacks[StackName] = "ROLLBACK_COMPLETE"
-            self.events[StackName] = [{"ResourceStatus": "CREATE_FAILED", "LogicalResourceId": "R", "ResourceStatusReason": reason}]
+            self.stacks[stack] = "ROLLBACK_COMPLETE" if old in ("", "REVIEW_IN_PROGRESS") else "UPDATE_ROLLBACK_COMPLETE"
+            self.events[stack] = [{"ResourceStatus": "CREATE_FAILED", "LogicalResourceId": "R", "ResourceStatusReason": reason}]
+            self._executed_ids[ChangeSetName] = "EXECUTE_FAILED"
         else:
-            self.stacks[StackName] = "CREATE_COMPLETE"
+            self.stacks[stack] = "CREATE_COMPLETE" if old in ("", "REVIEW_IN_PROGRESS") else "UPDATE_COMPLETE"
+            self._executed_ids[ChangeSetName] = "EXECUTE_COMPLETE"
+        if stack in self.stale_polls:
+            self._pending_stale[stack] = (self.stale_polls[stack], old)
 
     def describe_stack_events(self, StackName: str):
         return {"StackEvents": self.events.get(StackName, [])}
 
     def delete_stack(self, StackName: str):
+        self._maybe_raise("delete_stack")
         self.deleted.append(StackName)
         self.stacks.pop(StackName, None)
+        self.tags.pop(StackName, None)
 
 
 class FakeSession:
@@ -269,7 +314,7 @@ def test_apply_stops_at_the_first_failure():
 
 def test_unchanged_stack_is_reported_as_unchanged():
     cfn = FakeCfn()
-    cfn.stacks["sl2cw-telemetry"] = "CREATE_COMPLETE"
+    cfn.seed("sl2cw-telemetry", "CREATE_COMPLETE")
     cfn.no_changes.add("sl2cw-telemetry")
     code, out = _run(_opts(apply=True, confirm_account=ACCOUNT, only=["01"]), cfn)
     assert code == 0
@@ -336,7 +381,7 @@ def test_incomplete_discovery_stops_before_any_change():
 def test_destroy_previews_then_deletes_in_reverse_order():
     cfn = FakeCfn()
     for n in ("telemetry", "centralization", "s3-tables-access"):
-        cfn.stacks[f"sl2cw-{n}"] = "CREATE_COMPLETE"
+        cfn.seed(f"sl2cw-{n}", "CREATE_COMPLETE")
     out: list[str] = []
 
     def go(**kw):
@@ -354,7 +399,7 @@ def test_destroy_previews_then_deletes_in_reverse_order():
 
 def test_busy_stack_is_refused():
     cfn = FakeCfn()
-    cfn.stacks["s"] = "UPDATE_IN_PROGRESS"
+    cfn.seed("s", "UPDATE_IN_PROGRESS")
     d = CfnDeployer(cfn, sleep=lambda _s: None)
     with pytest.raises(StackError, match="busy"):
         d.create_change_set(StackSpec("01", "x", "s", "{}"))
@@ -362,7 +407,189 @@ def test_busy_stack_is_refused():
 
 def test_update_rollback_failed_gives_guidance():
     cfn = FakeCfn()
-    cfn.stacks["s"] = "UPDATE_ROLLBACK_FAILED"
+    cfn.seed("s", "UPDATE_ROLLBACK_FAILED")
     d = CfnDeployer(cfn, sleep=lambda _s: None)
     with pytest.raises(StackError, match="Continue the rollback"):
         d.create_change_set(StackSpec("01", "x", "s", "{}"))
+
+
+# --- review findings -----------------------------------------------------------
+
+
+def test_whitespace_scope_is_not_a_scope():
+    opts = ApplyOptions(scope="   ")
+    assert opts.scope is None
+    assert "Choose where" in validate_options(opts)
+    cfn = FakeCfn()
+    code, out = _run(ApplyOptions(scope="  \t "), cfn)
+    assert code == 2 and not cfn.change_sets
+
+
+def test_empty_only_is_refused():
+    assert "--only needs" in validate_options(ApplyOptions(scope="x", only=[]))
+
+
+@pytest.mark.parametrize("prefix", ["", "1abc", "a b", "-x", "a" * 40, "ok_underscore"])
+def test_invalid_stack_prefix_is_refused(prefix):
+    assert "--stack-prefix" in validate_options(ApplyOptions(scope="x", stack_prefix=prefix))
+    out: list[str] = []
+    assert run_destroy(ApplyOptions(stack_prefix=prefix), echo=out.append, session_factory=lambda: FakeSession(FakeCfn())) == 2
+
+
+def test_confirm_account_is_trimmed():
+    assert ApplyOptions(scope="x", confirm_account=f"  {ACCOUNT}\n").confirm_account == ACCOUNT
+
+
+def test_preview_never_deletes_an_existing_failed_stack():
+    cfn = FakeCfn()
+    cfn.seed("sl2cw-telemetry", "ROLLBACK_COMPLETE")
+    code, out = _run(_opts(only=["01"]), cfn)
+    assert code == 0 and "replace" in out
+    assert cfn.deleted == [] and cfn.stacks["sl2cw-telemetry"] == "ROLLBACK_COMPLETE"
+
+
+def test_apply_replaces_a_failed_stack_that_sl2cw_created():
+    cfn = FakeCfn()
+    cfn.seed("sl2cw-telemetry", "ROLLBACK_COMPLETE")
+    code, out = _run(_opts(apply=True, confirm_account=ACCOUNT, only=["01"]), cfn)
+    assert code == 0, out
+    assert cfn.deleted == ["sl2cw-telemetry"] and cfn.executed == ["sl2cw-telemetry"]
+
+
+def test_a_foreign_stack_with_the_same_name_is_never_changed():
+    cfn = FakeCfn()
+    cfn.seed("sl2cw-telemetry", "CREATE_COMPLETE", owned=False)
+    code, out = _run(_opts(apply=True, confirm_account=ACCOUNT, only=["01"]), cfn)
+    assert code == 1 and "not created by sl2cw" in out
+    assert cfn.executed == [] and cfn.deleted == []
+    cfn2 = FakeCfn()
+    cfn2.seed("sl2cw-telemetry", "ROLLBACK_COMPLETE", owned=False)
+    code, out = _run(_opts(apply=True, confirm_account=ACCOUNT, only=["01"]), cfn2)
+    assert code == 1 and cfn2.deleted == []
+
+
+def test_a_pending_stack_from_another_run_is_not_deleted_by_preview():
+    cfn = FakeCfn()
+    cfn.seed("sl2cw-telemetry", "REVIEW_IN_PROGRESS", owned=False)
+    code, _ = _run(_opts(only=["01"]), cfn)
+    assert code == 0
+    assert cfn.deleted == [] and "sl2cw-telemetry" in cfn.stacks  # we did not create it, so we do not remove it
+
+
+def test_destroy_only_deletes_stacks_sl2cw_created():
+    cfn = FakeCfn()
+    cfn.seed("sl2cw-telemetry", "CREATE_COMPLETE")
+    cfn.seed("sl2cw-centralization", "CREATE_COMPLETE", owned=False)
+    out: list[str] = []
+    code = run_destroy(
+        ApplyOptions(apply=True, confirm_account=ACCOUNT), echo=out.append, session_factory=lambda: FakeSession(cfn), sleep=lambda _s: None
+    )
+    assert code == 0
+    assert cfn.deleted == ["sl2cw-telemetry"]
+    assert "Leaving sl2cw-centralization alone" in "\n".join(out)
+
+
+def test_destroy_confirmation_does_not_talk_about_rule_scope():
+    cfn = FakeCfn()
+    cfn.seed("sl2cw-telemetry", "CREATE_COMPLETE")
+    out: list[str] = []
+    run_destroy(ApplyOptions(apply=True, confirm_account="nope"), echo=out.append, session_factory=lambda: FakeSession(cfn))
+    text = "\n".join(out)
+    assert "Rules apply to" not in text and "WHOLE ORGANIZATION" not in text and "DELETE CloudFormation stacks" in text
+
+
+def test_destroy_without_a_region_is_refused():
+    session = FakeSession(FakeCfn())
+    session.region_name = None
+    out: list[str] = []
+    assert run_destroy(ApplyOptions(), echo=out.append, session_factory=lambda: session) == 2
+    assert "No AWS region" in "\n".join(out)
+
+
+def test_stale_stack_status_after_execute_is_not_mistaken_for_the_result():
+    # After ExecuteChangeSet an updated stack can still report its old terminal status for a while.
+    for old in ("UPDATE_ROLLBACK_COMPLETE", "UPDATE_COMPLETE"):
+        cfn = FakeCfn()
+        cfn.seed("s", old)
+        cfn.stale_polls["s"] = 3
+        d = CfnDeployer(cfn, sleep=lambda _s: None)
+        spec = StackSpec("01", "x", "s", "{}")
+        info = d.create_change_set(spec)
+        assert d.execute(spec, info) == "UPDATE_COMPLETE"
+
+
+def test_failed_update_is_reported_with_reasons():
+    cfn = FakeCfn()
+    cfn.seed("s", "UPDATE_COMPLETE")
+    cfn.fail_create["s"] = ["boom"]
+    d = CfnDeployer(cfn, sleep=lambda _s: None)
+    spec = StackSpec("01", "x", "s", "{}")
+    with pytest.raises(StackError, match="boom"):
+        d.execute(spec, d.create_change_set(spec))
+
+
+def test_cloudformation_api_errors_become_readable_messages_not_tracebacks():
+    cfn = FakeCfn()
+    cfn.raise_on["create_change_set"] = _err("AccessDenied", "not allowed to call CreateChangeSet")
+    code, out = _run(_opts(only=["01"]), cfn)
+    assert code == 1 and "AccessDenied" in out and "Traceback" not in out
+    # destroy: a failing delete is reported, not raised
+    cfn2 = FakeCfn()
+    cfn2.seed("sl2cw-telemetry", "CREATE_COMPLETE")
+    cfn2.raise_on["delete_stack"] = _err("ValidationError", "Stack is protected from termination")
+    out2: list[str] = []
+    code2 = run_destroy(
+        ApplyOptions(apply=True, confirm_account=ACCOUNT), echo=out2.append, session_factory=lambda: FakeSession(cfn2), sleep=lambda _s: None
+    )
+    assert code2 == 1 and "FAILED" in "\n".join(out2)
+
+
+def test_unmatched_subscriber_name_stops_the_run():
+    cfn = FakeCfn()
+    subs = {"Tap Tset": ("arn:aws:kinesis:us-east-1:1:stream/s", "arn:aws:iam::1:role/r")}  # typo
+    code, out = _run(_opts(apply=True, confirm_account=ACCOUNT, subscribers=subs), cfn, report=_report(with_kinesis=True))
+    assert code == 2 and "Tap Tset" in out
+    assert not cfn.change_sets
+
+
+def test_skipped_templates_are_listed_at_the_end():
+    cfn = FakeCfn()
+    code, out = _run(_opts(apply=True, confirm_account=ACCOUNT), cfn, report=_report(with_kinesis=True))
+    assert code == 0
+    assert out.rstrip().split("Done. Next steps:")[0].count("Skipped:") >= 1
+    assert "05" in out.split("Skipped:")[-1]
+
+
+def test_interrupt_during_preview_removes_the_preview_artifacts():
+    cfn = FakeCfn()
+    real = cfn.describe_change_set
+    calls = {"n": 0}
+
+    def flaky(ChangeSetName, StackName=None):
+        calls["n"] += 1
+        if calls["n"] == 2:  # while previewing the second stack
+            raise KeyboardInterrupt
+        return real(ChangeSetName, StackName)
+
+    cfn.describe_change_set = flaky  # type: ignore[method-assign]
+    code, out = _run(_opts(), cfn)
+    assert code == 130 and "Interrupted" in out
+    assert not cfn.stacks  # no empty stacks left behind
+
+
+def test_internal_scope_mismatch_never_deploys(monkeypatch):
+    # If planning ever dropped the scope, the run must stop rather than deploy for the whole organization.
+    import sl2cw.planning.mapper as mapper
+
+    real = mapper.build_plan
+
+    def drop_scope(report, options):
+        plan = real(report, options)
+        plan.options.scope = None
+        return plan
+
+    monkeypatch.setattr(mapper, "build_plan", drop_scope)
+    cfn = FakeCfn()
+    code, out = _run(_opts(apply=True, confirm_account=ACCOUNT), cfn)
+    assert code == 2 and "scope in the plan does not match" in out
+    assert not cfn.change_sets

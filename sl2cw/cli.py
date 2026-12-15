@@ -212,7 +212,7 @@ def _apply_options(**kw):
 
     subs = parse_subscriber_args(kw.pop("subscriber", []) or [])
     only = kw.pop("only", None)
-    return ApplyOptions(only=[x.strip() for x in only.split(",") if x.strip()] if only else None, subscribers=subs, **kw)
+    return ApplyOptions(only=[x.strip() for x in only.split(",") if x.strip()] if only is not None else None, subscribers=subs, **kw)
 
 
 @app.command("apply")

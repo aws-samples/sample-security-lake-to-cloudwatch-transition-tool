@@ -27,6 +27,7 @@ _TEMPLATES: dict[str, tuple[str, str, list[str]]] = {
 }
 
 _DATABASE_NOT_FOUND = "Database not found"
+_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,30}$")
 
 
 @dataclass
@@ -45,6 +46,11 @@ class ApplyOptions:
     stack_prefix: str = "sl2cw"
     max_accounts: int = 1000
     discovery_timeout: int = 300
+
+    def __post_init__(self) -> None:
+        # Whitespace-only text is not a scope. Treating it as one would silently mean "everything".
+        self.scope = (self.scope or "").strip() or None
+        self.confirm_account = self.confirm_account.strip() if self.confirm_account is not None else None
 
 
 def _norm(name: str) -> str:
@@ -72,6 +78,10 @@ def validate_options(opts: ApplyOptions) -> Optional[str]:
         )
     if opts.scope and opts.whole_organization:
         return "Use either --scope or --whole-organization, not both."
+    if not _PREFIX_RE.match(opts.stack_prefix or ""):
+        return "--stack-prefix must start with a letter and use only letters, digits and hyphens (31 characters at most)."
+    if opts.only is not None and not opts.only:
+        return "--only needs at least one template number, for example --only 01,02."
     if opts.only:
         bad = [k for k in opts.only if k not in _TEMPLATES]
         if bad:
@@ -94,8 +104,10 @@ def _build_specs(
     account: str,
     plan: Any,
     echo: Callable[[str], None],
-) -> list[StackSpec]:
+) -> tuple[list[StackSpec], list[str]]:
+    """Return the stacks to deploy and a list of templates skipped (with the reason)."""
     specs: list[StackSpec] = []
+    skipped: list[str] = []
     for f in sorted(files, key=lambda x: x.deployment_order):
         key = f.filename[:2]
         if key not in _TEMPLATES or not f.filename.endswith(".yaml"):
@@ -110,13 +122,15 @@ def _build_specs(
             template_params = deployer.template_parameters(f.content)
             params, missing = _subscriber_parameters(template_params, plan, opts.subscribers)
             if missing:
+                names = ", ".join(sorted(missing))
                 echo(
                     "  Skipping template 05 (subscription filters): provide a Kinesis stream and IAM role for "
-                    f"{', '.join(sorted(missing))} with --subscriber NAME=DESTINATION_ARN,ROLE_ARN."
+                    f"{names} with --subscriber NAME=DESTINATION_ARN,ROLE_ARN."
                 )
+                skipped.append(f"05 ({label}): no --subscriber values for {names}")
                 continue
         specs.append(StackSpec(key, label, f"{opts.stack_prefix}-{suffix}", f.content, params, caps))
-    return specs
+    return specs, skipped
 
 
 def _subscriber_parameters(
@@ -149,15 +163,34 @@ def _subscriber_parameters(
     return params, missing
 
 
-def _confirm(opts: ApplyOptions, account: str, region: str, echo: Callable[[str], None], prompt: Callable[[str], str]) -> bool:
-    where = opts.scope if opts.scope else "THE WHOLE ORGANIZATION"
+def _unknown_subscribers(plan: Any, provided: dict[str, tuple[str, str]]) -> list[str]:
+    """--subscriber names that match no Kinesis subscriber in the plan (usually a typo)."""
+    known = {
+        _norm(sm.subscriber_name)
+        for sm in plan.subscriber_mappings
+        if sm.delivery_mechanism in ("KINESIS_STREAMS", "KINESIS_FIREHOSE")
+    }
+    return sorted(name for name in provided if _norm(name) not in known)
+
+
+def _confirm(
+    opts: ApplyOptions,
+    account: str,
+    region: str,
+    echo: Callable[[str], None],
+    prompt: Callable[[str], str],
+    *,
+    action: str,
+    where: Optional[str],
+) -> bool:
     echo("")
-    echo("About to create or update CloudFormation stacks in:")
+    echo(f"About to {action} in:")
     echo(f"  Account: {account}")
     echo(f"  Region:  {region}")
-    echo(f"  Rules apply to: {where}")
+    if where:
+        echo(f"  Rules apply to: {where}")
     if opts.confirm_account is not None:
-        return opts.confirm_account.strip() == account
+        return opts.confirm_account == account
     if not sys.stdin.isatty():
         echo("Not an interactive terminal. Pass --confirm-account " + account + " to proceed.")
         return False
@@ -190,7 +223,8 @@ def run_apply(
     discover: Optional[Callable[[ApplyOptions, Callable[[str], None]], Any]] = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
-    """Return 0 on success, 1 on a deployment failure, 2 on bad options or failed prerequisites."""
+    """Return 0 on success, 1 on a deployment failure, 2 on bad options or failed prerequisites,
+    130 when interrupted."""
     from sl2cw.discovery.client import get_session
     from sl2cw.generators.cloudformation import CloudFormationGenerator
     from sl2cw.planning.mapper import build_plan
@@ -201,7 +235,11 @@ def run_apply(
         echo(error)
         return 2
 
-    session = session_factory() if session_factory else get_session(opts.region, opts.profile)
+    try:
+        session = session_factory() if session_factory else get_session(opts.region, opts.profile)
+    except Exception as exc:  # noqa: BLE001 - bad profile, unreadable config, and so on
+        echo(f"Could not create an AWS session: {exc}")
+        return 2
     region = getattr(session, "region_name", None) or opts.region
     if not region:
         echo("No AWS region. Pass --region, set AWS_REGION, or configure a default region.")
@@ -233,6 +271,10 @@ def run_apply(
         scope=opts.scope,
     )
     plan = build_plan(report, plan_options)
+    # The scope the user asked for must be the scope in the templates. Never fall back to "everything".
+    if plan.options.scope != opts.scope:
+        echo("Internal check failed: the scope in the plan does not match the scope you asked for. Nothing was changed.")
+        return 2
     incomplete = [w for w in plan.warnings if w.category == "incomplete_discovery"]
     if incomplete and not opts.allow_incomplete:
         for w in incomplete:
@@ -243,10 +285,18 @@ def run_apply(
     if not plan.source_mappings:
         echo("Discovery found no Security Lake sources. Nothing to deploy.")
         return 2
+    unknown = _unknown_subscribers(plan, opts.subscribers)
+    if unknown:
+        echo("These --subscriber names match no Kinesis subscriber in Security Lake: " + ", ".join(unknown) + ". Nothing was changed.")
+        return 2
 
     files = CloudFormationGenerator().generate_all(plan)
     deployer = CfnDeployer(session.client("cloudformation"), echo=echo, sleep=sleep)
-    specs = _build_specs(files, deployer, opts, account, plan, echo)
+    try:
+        specs, skipped = _build_specs(files, deployer, opts, account, plan, echo)
+    except StackError as exc:
+        echo(str(exc))
+        return 1
     if not specs:
         echo("No templates selected.")
         return 2
@@ -258,21 +308,34 @@ def run_apply(
     echo("Stacks: " + ", ".join(f"{s.stack_name} ({s.key})" for s in specs))
 
     echo("")
-    echo("Previewing changes (change sets are created and removed; nothing is deployed)...")
-    previews: dict[str, ChangeSetInfo] = {}
+    echo("Previewing changes (change sets, and the empty stack CloudFormation needs for a new one, are created and removed; nothing is deployed)...")
+    current: Optional[tuple[StackSpec, ChangeSetInfo]] = None
     try:
         for spec in specs:
-            info = deployer.create_change_set(spec)
-            previews[spec.key] = info
-            echo(f"- {spec.key} {spec.label} [{spec.stack_name}]: " + ("no changes" if info.empty else f"{info.change_type.lower()}, {len(info.changes)} change(s)"))
+            info = deployer.create_change_set(spec, preview=True)
+            current = (spec, info)
+            if info.preview_only:
+                echo(f"- {spec.key} {spec.label} [{spec.stack_name}]: replace")
+            else:
+                echo(f"- {spec.key} {spec.label} [{spec.stack_name}]: " + ("no changes" if info.empty else f"{info.change_type.lower()}, {len(info.changes)} change(s)"))
             for line in info.changes[:25]:
                 echo(f"    {line}")
             if len(info.changes) > 25:
                 echo(f"    ... and {len(info.changes) - 25} more")
             deployer.discard_preview(spec, info)
+            current = None
     except StackError as exc:
         echo(f"Preview failed: {exc}")
         return 1
+    except KeyboardInterrupt:
+        if current:
+            deployer.discard_preview(*current)
+        echo("Interrupted. Preview change sets were removed. Nothing was deployed.")
+        return 130
+
+    if skipped:
+        echo("")
+        echo("Skipped: " + "; ".join(skipped))
 
     if not opts.apply:
         echo("")
@@ -280,31 +343,37 @@ def run_apply(
         echo(f"To deploy, run again with --apply --confirm-account {account}")
         return 0
 
-    if not _confirm(opts, account, region, echo, prompt):
+    if not _confirm(opts, account, region, echo, prompt, action="create or update CloudFormation stacks", where=where if opts.scope else "THE WHOLE ORGANIZATION"):
         echo("Confirmation did not match. Nothing was deployed.")
         return 2
 
     echo("")
     echo("Deploying...")
     deployed: list[str] = []
-    for spec in specs:
-        echo(f"- {spec.key} {spec.label}")
-        try:
-            result = _deploy_one(deployer, spec, opts, echo, sleep)
-        except StackError as exc:
-            echo(f"  FAILED: {exc}")
-            if deployed:
-                echo("  Already deployed: " + ", ".join(deployed))
-            echo("  Nothing after this step was deployed. Fix the cause and run again; finished stacks show no changes.")
-            return 1
-        echo(f"  {result}")
-        deployed.append(spec.stack_name)
+    try:
+        for spec in specs:
+            echo(f"- {spec.key} {spec.label}")
+            try:
+                result = _deploy_one(deployer, spec, opts, echo, sleep)
+            except StackError as exc:
+                echo(f"  FAILED: {exc}")
+                if deployed:
+                    echo("  Already deployed: " + ", ".join(deployed))
+                echo("  Nothing after this step was deployed. Fix the cause and run again; finished stacks show no changes.")
+                return 1
+            echo(f"  {result}")
+            deployed.append(spec.stack_name)
+    except KeyboardInterrupt:
+        echo("Interrupted. A stack operation that already started keeps running in CloudFormation; check the console before running again.")
+        return 130
 
     echo("")
+    if skipped:
+        echo("Skipped: " + "; ".join(skipped))
     echo("Done. Next steps:")
     echo("  - Check that logs arrive in the destination log groups before changing downstream consumers.")
     echo("  - Security Lake keeps running. You pay ingestion on both until you decide what to turn off.")
-    echo(f"  - To remove what sl2cw created, run: sl2cw destroy --profile ... (preview), then add --apply.")
+    echo("  - To remove what sl2cw created, run: sl2cw destroy (preview), then add --apply.")
     return 0
 
 
@@ -318,21 +387,22 @@ def _deploy_one(
         try:
             return deployer.execute(spec, info)
         except StackError as exc:
-            waiting = spec.key == "04" and _DATABASE_NOT_FOUND in str(exc) and time.monotonic() < deadline
-            if not waiting:
-                if spec.key == "04" and _DATABASE_NOT_FOUND in str(exc):
-                    raise StackError(
-                        f"{exc} The logs database appears only after log data has flowed through the S3 Tables integration. "
-                        "Wait for data, then run again with --only 04 (or pass --wait-for-data-minutes)."
-                    ) from exc
+            database_missing = spec.key == "04" and _DATABASE_NOT_FOUND in str(exc)
+            if not database_missing:
                 raise
+            if time.monotonic() >= deadline:
+                raise StackError(
+                    f"{exc} The logs database appears only after log data has flowed through the S3 Tables integration. "
+                    "Wait for data, then run again with --only 04 (or pass --wait-for-data-minutes)."
+                ) from exc
             echo("  The logs database does not exist yet. Waiting 5 minutes for data to arrive, then retrying...")
             _remove_failed(deployer, spec)
             sleep(300)
 
 
 def _remove_failed(deployer: CfnDeployer, spec: StackSpec) -> None:
-    if deployer.stack_status(spec.stack_name) in {"ROLLBACK_COMPLETE", "CREATE_FAILED"}:
+    stack = deployer.describe_stack(spec.stack_name)
+    if stack and stack["StackStatus"] in {"ROLLBACK_COMPLETE", "CREATE_FAILED"} and deployer.is_owned(stack):
         deployer.delete_stack(spec.stack_name)
 
 
@@ -347,22 +417,41 @@ def run_destroy(
     """Delete the stacks sl2cw created, in reverse order. Preview unless ``opts.apply``."""
     from sl2cw.discovery.client import get_session
 
-    session = session_factory() if session_factory else get_session(opts.region, opts.profile)
+    if not _PREFIX_RE.match(opts.stack_prefix or ""):
+        echo("--stack-prefix must start with a letter and use only letters, digits and hyphens (31 characters at most).")
+        return 2
+    try:
+        session = session_factory() if session_factory else get_session(opts.region, opts.profile)
+    except Exception as exc:  # noqa: BLE001
+        echo(f"Could not create an AWS session: {exc}")
+        return 2
     region = getattr(session, "region_name", None) or opts.region
+    if not region:
+        echo("No AWS region. Pass --region, set AWS_REGION, or configure a default region.")
+        return 2
     account, checks = run_preflight(session, opts.stack_prefix, needs_lake_formation=False)
-    _print_checks(echo, checks)
+    _print_checks(echo, [c for c in checks if c.name in {"AWS credentials", "CloudFormation access"}])
     if account is None or any(c.status == FAIL and c.name in {"AWS credentials", "CloudFormation access"} for c in checks):
         echo("Prerequisites are not met. Nothing was changed.")
         return 2
 
     deployer = CfnDeployer(session.client("cloudformation"), echo=echo, sleep=sleep)
     found: list[str] = []
-    for key in sorted(_TEMPLATES, reverse=True):
-        name = f"{opts.stack_prefix}-{_TEMPLATES[key][0]}"
-        if deployer.stack_status(name):
-            found.append(name)
+    foreign: list[str] = []
+    try:
+        for key in sorted(_TEMPLATES, reverse=True):
+            name = f"{opts.stack_prefix}-{_TEMPLATES[key][0]}"
+            stack = deployer.describe_stack(name)
+            if not stack:
+                continue
+            (found if deployer.is_owned(stack) else foreign).append(name)
+    except StackError as exc:
+        echo(str(exc))
+        return 1
+    for name in foreign:
+        echo(f"Leaving {name} alone: it was not created by sl2cw.")
     if not found:
-        echo(f"No {opts.stack_prefix} stacks found in {account} / {region}.")
+        echo(f"No sl2cw stacks found in {account} / {region} with the prefix {opts.stack_prefix}.")
         return 0
     echo("")
     echo("These stacks would be deleted, in this order:")
@@ -375,15 +464,19 @@ def run_destroy(
     if not opts.apply:
         echo(f"\nThis was a preview. To delete, run again with --apply --confirm-account {account}")
         return 0
-    if not _confirm(opts, account, region, echo, prompt):
+    if not _confirm(opts, account, region, echo, prompt, action="DELETE CloudFormation stacks", where=None):
         echo("Confirmation did not match. Nothing was deleted.")
         return 2
-    for name in found:
-        echo(f"- deleting {name}")
-        try:
-            deployer.delete_stack(name)
-        except StackError as exc:
-            echo(f"  FAILED: {exc}")
-            return 1
+    try:
+        for name in found:
+            echo(f"- deleting {name}")
+            try:
+                deployer.delete_stack(name)
+            except StackError as exc:
+                echo(f"  FAILED: {exc}")
+                return 1
+    except KeyboardInterrupt:
+        echo("Interrupted. A deletion that already started keeps running in CloudFormation.")
+        return 130
     echo("Done.")
     return 0
