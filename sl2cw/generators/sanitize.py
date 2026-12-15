@@ -76,3 +76,31 @@ def ts_safe(value: str) -> str:
 def safe_resource_name(value: str) -> str:
     """Sanitize a value for use as a resource/logical ID (alphanumeric + hyphens only)."""
     return re.sub(r'[^a-zA-Z0-9\-]', '', value)
+
+
+def one_line(value: str) -> str:
+    """Collapse a value to a single line of text for use in comments and descriptions.
+
+    Newlines and other control characters are replaced with spaces, and comment
+    terminators are neutralized so a value cannot end a block comment early.
+    """
+    value = _strip_control_chars(str(value))
+    value = " ".join(value.split())
+    return value.replace("*/", "* /")
+
+
+def unique_id(base: str, used: set[str]) -> str:
+    """Return ``base``, or ``base`` with a numeric suffix when it is already in ``used``.
+
+    Identifiers derived from user-visible names drop characters that are not
+    allowed in resource names, so two different names can map to the same
+    identifier. The first one keeps its plain identifier; later ones get ``_2``,
+    ``_3`` and so on. The chosen value is added to ``used``.
+    """
+    candidate = base
+    n = 2
+    while candidate in used:
+        candidate = f"{base}_{n}"
+        n += 1
+    used.add(candidate)
+    return candidate

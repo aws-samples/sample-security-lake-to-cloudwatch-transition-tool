@@ -13,7 +13,7 @@ from __future__ import annotations
 from typing import Optional
 
 from sl2cw.generators.base import IaCGenerator
-from sl2cw.generators.sanitize import hcl_safe, safe_resource_name
+from sl2cw.generators.sanitize import hcl_safe, one_line, safe_resource_name, unique_id
 from sl2cw.planning.models import IaCFile, GenerationPlan, TelemetryRegionScope
 from sl2cw.data_sources import SOURCE_TO_CW_DATA_SOURCE as _SOURCE_TO_CW
 from sl2cw.generators.serialize import to_hcl
@@ -258,6 +258,12 @@ class TerraformGenerator(IaCGenerator):
             return None
         dest_account = plan.options.destination_account_id
         acct = f'"{hcl_safe(dest_account)}"' if dest_account else "var.destination_account_id"
+        # The S3 Tables integration resource lives in 02 and is only generated when there are
+        # source regions, so only depend on it in that case.
+        integration_dep = (
+            '  depends_on = [awscc_observabilityadmin_s3_table_integration.this]\n'
+            if sorted({sm.region for sm in plan.source_mappings}) else ''
+        )
         content = (
             '# Lake Formation query access for S3 Tables, deployed from the CloudFormation template\n'
             '# shipped next to this file. Deploy it only after log data has flowed through the\n'
@@ -271,7 +277,7 @@ class TerraformGenerator(IaCGenerator):
             '  parameters = {\n'
             f'    DestinationAccountId = {acct}\n'
             '  }\n'
-            '  depends_on = [awscc_observabilityadmin_s3_table_integration.this]\n'
+            f'{integration_dep}'
             '}\n'
         )
         return IaCFile(filename="04-s3-tables-and-query-access.tf", content=content, deployment_order=4)
@@ -286,32 +292,36 @@ class TerraformGenerator(IaCGenerator):
             '',
         ]
 
-        # Generate a variable pair per subscriber
-        for sub in kinesis_subs:
-            suffix = _safe_id(sub.subscriber_name).lower()
+        # Identifiers drop characters Terraform does not allow, so two subscriber names can
+        # map to the same identifier; make each one unique.
+        used_suffixes: set[str] = set()
+        suffixes = [unique_id(_safe_id(sub.subscriber_name).lower(), used_suffixes) for sub in kinesis_subs]
+
+        for sub, suffix in zip(kinesis_subs, suffixes):
             mechanism_label = (
                 "Kinesis Data Stream" if sub.delivery_mechanism == "KINESIS_STREAMS"
                 else "Kinesis Firehose delivery stream"
             )
+            name = hcl_safe(one_line(sub.subscriber_name)).replace("'", "")
             lines.append(f'variable "destination_arn_{suffix}" {{')
             lines.append(f'  type        = string')
-            lines.append(f'  description = "ARN of the {mechanism_label} for subscriber \'{sub.subscriber_name}\'."')
+            lines.append(f'  description = "ARN of the {mechanism_label} for subscriber \'{name}\'."')
             lines.append(f'}}')
             lines.append(f'')
             lines.append(f'variable "role_arn_{suffix}" {{')
             lines.append(f'  type        = string')
-            lines.append(f'  description = "IAM role ARN for CloudWatch Logs to put records for subscriber \'{sub.subscriber_name}\'."')
+            lines.append(f'  description = "IAM role ARN for CloudWatch Logs to put records for subscriber \'{name}\'."')
             lines.append(f'}}')
             lines.append(f'')
 
-        for sub in kinesis_subs:
-            suffix = _safe_id(sub.subscriber_name).lower()
+        used_resources: set[str] = set()
+        for sub, suffix in zip(kinesis_subs, suffixes):
             for lg in sub.source_log_groups:
-                res_name = f"sub_{_safe_id(sub.subscriber_name)}_{_safe_id(lg)}"
-                lines.append(f'# Subscriber: {sub.subscriber_name} (principal: {sub.principal})')
+                res_name = unique_id(f"sub_{_safe_id(sub.subscriber_name)}_{_safe_id(lg)}", used_resources)
+                lines.append(f'# Subscriber: {one_line(sub.subscriber_name)} (principal: {one_line(sub.principal)})')
                 lines.append(f'resource "aws_cloudwatch_log_subscription_filter" "{res_name}" {{')
-                lines.append(f'  log_group_name  = "{lg}"')
-                lines.append(f'  name            = "sl2cw-{_safe_id(sub.subscriber_name)}"')
+                lines.append(f'  log_group_name  = "{hcl_safe(lg)}"')
+                lines.append(f'  name            = "sl2cw-{suffix}"')
                 lines.append(f'  filter_pattern  = ""')
                 lines.append(f'  destination_arn = var.destination_arn_{suffix}')
                 lines.append(f'  role_arn        = var.role_arn_{suffix}')
@@ -320,4 +330,3 @@ class TerraformGenerator(IaCGenerator):
 
         content = "\n".join(lines) + "\n"
         return IaCFile(filename="05-subscription-filters.tf", content=content, deployment_order=5)
-
