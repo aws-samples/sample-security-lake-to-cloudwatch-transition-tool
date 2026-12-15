@@ -6,7 +6,7 @@ import json
 from typing import Optional
 
 from sl2cw.generators.base import IaCGenerator
-from sl2cw.generators.sanitize import yaml_safe, safe_resource_name
+from sl2cw.generators.sanitize import one_line, unique_id, yaml_safe, safe_resource_name
 from sl2cw.planning.models import IaCFile, GenerationPlan, TelemetryRegionScope
 from sl2cw.data_sources import SOURCE_TO_TELEMETRY as _SOURCE_TO_TELEMETRY, LOG_GROUP_TO_DATA_SOURCE as _LOG_GROUP_TO_DATA_SOURCE, SOURCE_TO_CW_DATA_SOURCE as _SOURCE_TO_CW
 
@@ -612,17 +612,19 @@ class CloudFormationGenerator(IaCGenerator):
         ]
 
         # Generate LakeFormation permission grants per subscriber
+        used_grant_ids: set[str] = set()
         for sub in lf_subs:
-            logical_id = f"LakeFormationGrant{_safe_id(sub.subscriber_name)}"
+            logical_id = unique_id(f"LakeFormationGrant{_safe_id(sub.subscriber_name)}", used_grant_ids)
             principal_parts = sub.principal.split(":")
             subscriber_account_id = principal_parts[4] if len(principal_parts) >= 5 else sub.principal
             lines.append(f"  {logical_id}:")
-            lines.append(f"    # Subscriber: {yaml_safe(sub.subscriber_name)}")
+            lines.append(f"    # Subscriber: {one_line(sub.subscriber_name)}")
             lines.append(f"    DependsOn: S3TablesLakeFormationResource")
             lines.append(f"    Type: AWS::LakeFormation::Permissions")
             lines.append(f"    Properties:")
             lines.append(f"      DataLakePrincipal:")
-            lines.append(f"        DataLakePrincipalIdentifier: '{subscriber_account_id}'")
+            principal_literal = one_line(subscriber_account_id).replace("'", "''")
+            lines.append(f"        DataLakePrincipalIdentifier: '{principal_literal}'")
             lines.append(f"      Resource:")
             lines.append(f"        TableResource:")
             lines.append(f"          CatalogId: !Sub '${{DestinationAccountId}}:s3tablescatalog/aws-cloudwatch'")
@@ -663,9 +665,14 @@ class CloudFormationGenerator(IaCGenerator):
 
         eks_source_pattern = "/aws/eks/{cluster-name}/cluster"
 
+        # Identifiers drop characters CloudFormation does not allow, so two subscriber names
+        # can map to the same identifier; make each one unique.
+        used_suffixes: set[str] = set()
+        suffix_by_id = {id(sub): unique_id(_safe_id(sub.subscriber_name), used_suffixes) for sub in kinesis_subs}
+
         # Generate a DestinationArn and RoleArn parameter per subscriber
         for sub in kinesis_subs:
-            param_suffix = _safe_id(sub.subscriber_name)
+            param_suffix = suffix_by_id[id(sub)]
             mechanism_label = (
                 "Kinesis Data Stream" if sub.delivery_mechanism == "KINESIS_STREAMS"
                 else "Kinesis Firehose delivery stream"
@@ -673,11 +680,11 @@ class CloudFormationGenerator(IaCGenerator):
             lines.append(f"  DestinationArn{param_suffix}:")
             lines.append(f"    Type: String")
             lines.append(f"    Description: >-")
-            lines.append(f"      ARN of the {mechanism_label} for subscriber '{sub.subscriber_name}'.")
+            lines.append(f"      ARN of the {mechanism_label} for subscriber '{one_line(sub.subscriber_name)}'.")
             lines.append(f"  RoleArn{param_suffix}:")
             lines.append(f"    Type: String")
             lines.append(f"    Description: >-")
-            lines.append(f"      IAM role ARN that CloudWatch Logs assumes to put records for subscriber '{sub.subscriber_name}'.")
+            lines.append(f"      IAM role ARN that CloudWatch Logs assumes to put records for subscriber '{one_line(sub.subscriber_name)}'.")
 
         lines.append("")
         lines.append("Resources:")
@@ -687,12 +694,13 @@ class CloudFormationGenerator(IaCGenerator):
         CW_SUBSCRIPTION_FILTER_LIMIT = 2
         log_group_filter_count: dict[str, int] = {}
 
+        used_logical_ids: set[str] = set()
         for sub in kinesis_subs:
-            param_suffix = _safe_id(sub.subscriber_name)
+            param_suffix = suffix_by_id[id(sub)]
             for lg in sub.source_log_groups:
                 # Replace the EKS placeholder with the static centralized name
                 target_lg = EKS_CENTRALIZED_LOG_GROUP_NAME if lg == eks_source_pattern else lg
-                logical_id = f"SubFilter{_safe_id(sub.subscriber_name)}{_safe_id(target_lg)}"
+                logical_id = unique_id(f"SubFilter{param_suffix}{_safe_id(target_lg)}", used_logical_ids)
 
                 current_count = log_group_filter_count.get(target_lg, 0)
                 exceeded = current_count >= CW_SUBSCRIPTION_FILTER_LIMIT
@@ -700,15 +708,15 @@ class CloudFormationGenerator(IaCGenerator):
                 # Build the resource body once, then emit active or commented
                 body = [
                     f"{logical_id}:",
-                    f"  # Subscriber: {yaml_safe(sub.subscriber_name)}",
+                    f"  # Subscriber: {one_line(sub.subscriber_name)}",
                 ]
                 if sub.subscriber_description:
-                    body.append(f"  # Description: {yaml_safe(sub.subscriber_description)}")
+                    body.append(f"  # Description: {one_line(sub.subscriber_description)}")
                 body.extend([
                     f"  Type: AWS::Logs::SubscriptionFilter",
                     f"  Properties:",
                     f"    LogGroupName: {yaml_safe(target_lg)}",
-                    f"    FilterName: {yaml_safe('sl2cw-' + _safe_id(sub.subscriber_name).lower())}",
+                    f"    FilterName: {yaml_safe('sl2cw-' + param_suffix.lower())}",
                     f"    FilterPattern: ''",
                     f"    DestinationArn: !Ref DestinationArn{param_suffix}",
                     f"    RoleArn: !Ref RoleArn{param_suffix}",

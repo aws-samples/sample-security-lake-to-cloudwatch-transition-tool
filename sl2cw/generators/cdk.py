@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 from sl2cw.generators.base import IaCGenerator
-from sl2cw.generators.sanitize import ts_safe, safe_resource_name
+from sl2cw.generators.sanitize import one_line, ts_safe, safe_resource_name, unique_id
 from sl2cw.planning.models import IaCFile, GenerationPlan, TelemetryRegionScope
 from sl2cw.data_sources import SOURCE_TO_CW_DATA_SOURCE as _SOURCE_TO_CW
 from sl2cw.generators.serialize import to_ts
@@ -290,13 +290,17 @@ class CDKGenerator(IaCGenerator):
         if not kinesis_subs:
             return None
 
-        # Build per-subscriber props interface
+        # Identifiers drop characters TypeScript and CDK do not allow, so two subscriber
+        # names can map to the same identifier; make each one unique.
+        used_suffixes: set[str] = set()
+        suffixes = [unique_id(_safe_id(sub.subscriber_name), used_suffixes) for sub in kinesis_subs]
+
         props_fields = []
-        for sub in kinesis_subs:
-            suffix = _safe_id(sub.subscriber_name)
-            props_fields.append(f"  /** ARN of the delivery stream for subscriber '{sub.subscriber_name}' */")
+        for sub, suffix in zip(kinesis_subs, suffixes):
+            name = one_line(sub.subscriber_name)
+            props_fields.append(f"  /** ARN of the delivery stream for subscriber '{name}' */")
             props_fields.append(f"  destinationArn{suffix}: string;")
-            props_fields.append(f"  /** IAM role ARN for subscriber '{sub.subscriber_name}' */")
+            props_fields.append(f"  /** IAM role ARN for subscriber '{name}' */")
             props_fields.append(f"  roleArn{suffix}: string;")
 
         lines = [
@@ -316,14 +320,14 @@ class CDKGenerator(IaCGenerator):
             "",
         ])
 
-        for sub in kinesis_subs:
-            suffix = _safe_id(sub.subscriber_name)
+        used_ids: set[str] = set()
+        for sub, suffix in zip(kinesis_subs, suffixes):
             for lg in sub.source_log_groups:
-                var_name = f"sub{_safe_id(sub.subscriber_name)}{_safe_id(lg)}"
-                lines.append(f"    // Subscriber: {sub.subscriber_name} (principal: {sub.principal})")
+                var_name = unique_id(f"sub{suffix}{_safe_id(lg)}", used_ids)
+                lines.append(f"    // Subscriber: {one_line(sub.subscriber_name)} (principal: {one_line(sub.principal)})")
                 lines.append(f"    new logs.CfnSubscriptionFilter(this, '{var_name}', {{")
-                lines.append(f"      logGroupName: '{lg}',")
-                lines.append(f"      filterName: 'sl2cw-{_safe_id(sub.subscriber_name).lower()}',")
+                lines.append(f"      logGroupName: '{ts_safe(lg)}',")
+                lines.append(f"      filterName: 'sl2cw-{suffix.lower()}',")
                 lines.append(f"      filterPattern: '',")
                 lines.append(f"      destinationArn: props.destinationArn{suffix},")
                 lines.append(f"      roleArn: props.roleArn{suffix},")

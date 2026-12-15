@@ -235,10 +235,13 @@ def test_property_8_ocsf_conditional_generation(
         # Security Hub CSPM findings use OCSF 1.1 with no mapping_version by design,
         # so a plan whose only source is SH_FINDINGS carries "1.1", not the global version.
         source_names = {sm.source_name for sm in plan.source_mappings}
-        expected = "1.1" if source_names == {"SH_FINDINGS"} else numeric
-        assert expected in ocsf_file.content, (
-            f"OCSF file must contain version string '{expected}'"
-        )
+        if source_names == {"SH_FINDINGS"}:
+            assert 'version: "1.1"' in ocsf_file.content, "Security Hub CSPM pipelines use OCSF 1.1"
+            assert "mapping_version" not in ocsf_file.content
+        else:
+            assert f'version: "{numeric}"' in ocsf_file.content, (
+                f"OCSF file must contain version string '{numeric}'"
+            )
 
 
 # ===========================================================================

@@ -73,7 +73,7 @@ sl2cw discover --headless --redact --output ./output
 | `--ocsf-version` | `v1.5` | *(disabled)* | Enable OCSF transformation at the specified version |
 | `--region` | AWS region | *(from credential chain)* | Override the default AWS region |
 | `--redact` | — | false | Redact sensitive fields (account IDs, ARNs) in exported JSON |
-| `--max-accounts` | integer | `1000` | Maximum number of accounts to discover |
+| `--max-accounts` | integer | `1000` | Maximum number of organization accounts to list (used for the destination account choices; discovery still covers every account Security Lake reports) |
 | `--discovery-timeout` | seconds | `300` | Discovery timeout in seconds. A timeout is reported as incomplete discovery and the command exits with code 2 |
 | `--scope` | expression | *(whole organization)* | Limit telemetry and centralization rules, for example `AccountId = '123456789012'` |
 

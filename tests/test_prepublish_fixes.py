@@ -218,3 +218,85 @@ def test_scope_with_quotes_cannot_break_out_of_generated_code():
     parsed = yaml.safe_load(cfn)
     scopes = {r["Properties"]["Rule"]["Scope"] for r in parsed["Resources"].values()}
     assert scopes == {nasty}
+
+
+# --- Subscription filters: injection and identifier collisions ---------------
+
+
+def _load_cfn_yaml(text: str):
+    """Parse CloudFormation YAML, ignoring intrinsic function tags such as !Ref."""
+    import yaml
+
+    class _Loader(yaml.SafeLoader):
+        pass
+
+    _Loader.add_multi_constructor("!", lambda loader, suffix, node: None)
+    return yaml.load(text, Loader=_Loader)  # noqa: S506 - SafeLoader subclass
+
+
+def _kinesis_plan(names_and_groups):
+    plan = _plan()
+    plan.subscriber_mappings = [
+        SubscriberMapping(
+            subscriber_id=f"s{i}",
+            subscriber_name=name,
+            principal="111122223333",
+            access_type="S3",
+            delivery_mechanism="KINESIS_STREAMS",
+            source_log_groups=groups,
+        )
+        for i, (name, groups) in enumerate(names_and_groups)
+    ]
+    return plan
+
+
+def test_subscriber_names_and_log_groups_cannot_break_out_of_generated_code():
+    nasty_name = 'x\nresource "null_resource" "pwn" {}\n// */ end'
+    nasty_group = 'a"b${x}`y`'
+    plan = _kinesis_plan([(nasty_name, [nasty_group])])
+    tf = TerraformGenerator().generate_subscription_filters(plan).content
+    ts = CDKGenerator().generate_subscription_filters(plan).content
+    cfn = CloudFormationGenerator().generate_subscription_filters(plan).content
+    # The collapsed name may appear inside a one-line comment, but never as a statement.
+    assert not [line for line in tf.splitlines() if line.lstrip().startswith('resource "null_resource"')]
+    assert "${x}" not in tf.replace("$${x}", "")
+    for line in ts.splitlines():
+        stripped = line.lstrip()
+        if 'null_resource' in line:
+            assert stripped.startswith(("//", "/**")), line  # only ever inside a one-line comment
+        if stripped.startswith("/**"):
+            assert line.count("*/") == 1, line  # a name cannot close the doc comment early
+    assert "`y`" not in ts.replace("\\`y\\`", "")
+    _load_cfn_yaml(cfn)  # still valid YAML
+
+
+def test_subscriber_identifiers_stay_unique_when_names_collide():
+    plan = _kinesis_plan([("a-b", ["/aws/x"]), ("a_b", ["/aws/x"]), ("a-b", ["aws-x", "/aws/x"])])
+    tf = TerraformGenerator().generate_subscription_filters(plan).content
+    declared = re.findall(r'^variable "([^"]+)"', tf, re.M)
+    resources = re.findall(r'^resource "[^"]+" "([^"]+)"', tf, re.M)
+    assert len(declared) == len(set(declared)) and len(resources) == len(set(resources))
+    ts = CDKGenerator().generate_subscription_filters(plan).content
+    construct_ids = re.findall(r"CfnSubscriptionFilter\(this, '([^']+)'", ts)
+    assert len(construct_ids) == len(set(construct_ids)) == 4
+    props = re.findall(r"^  (destinationArn\w+|roleArn\w+): string;", ts, re.M)
+    assert len(props) == len(set(props))
+    parsed = _load_cfn_yaml(CloudFormationGenerator().generate_subscription_filters(plan).content)
+    assert len(parsed["Parameters"]) == 6
+
+
+def test_terraform_references_always_resolve():
+    for lf, dest in ((True, True), (True, False), (False, True)):
+        plan = _plan(with_lf_subscriber=lf)
+        plan.options.ocsf_version = OCSFVersion.V1_5
+        if not dest:
+            plan.options.destination_account_id = None
+        for sources in (plan.source_mappings, []):
+            plan.source_mappings = sources
+            files = TerraformGenerator().generate_all(plan)
+            text = "\n".join(f.content for f in files if f.filename.endswith(".tf"))
+            declared = set(re.findall(r'^resource "([^"]+)" "([^"]+)"', text, re.M))
+            referenced = set(re.findall(r"\b((?:awscc|aws)_[a-z0-9_]+)\.([a-z0-9_]+)\b", text))
+            for ref in referenced:
+                if ref[0] in {"awscc_observabilityadmin_organization_centralization_rule", "awscc_observabilityadmin_s3_table_integration", "aws_iam_role"}:
+                    assert ref in declared, (lf, dest, bool(sources), ref)
