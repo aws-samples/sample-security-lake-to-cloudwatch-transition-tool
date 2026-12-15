@@ -6,6 +6,14 @@ import ExportStep from './ExportStep'
 import { WizardProvider, useWizard } from '../context/WizardContext'
 import type { GenerationPlan, IaCFileMetadata } from '../types'
 
+// The components fetch a CSRF session token before every API call. Stub the api module so
+// each test controls fetch() directly instead of also having to answer /api/session-token.
+vi.mock('../api', () => ({
+  getSessionToken: async () => 'test-token',
+  apiFetch: (url: string, options?: RequestInit) => fetch(url, options),
+}))
+
+
 // ── Fixtures ──────────────────────────────────────────────────────────────────
 
 const mockPlan: GenerationPlan = {
@@ -55,23 +63,18 @@ async function renderWithPlan() {
 
 describe('ExportStep', () => {
   beforeEach(() => {
-    // jsdom doesn't implement URL.createObjectURL/revokeObjectURL — define them
-    if (!URL.createObjectURL) {
-      Object.defineProperty(URL, 'createObjectURL', {
-        writable: true,
-        value: vi.fn().mockReturnValue('blob:http://localhost/fake-url'),
-      })
-    } else {
-      ;(URL.createObjectURL as ReturnType<typeof vi.fn>).mockReturnValue(
-        'blob:http://localhost/fake-url'
-      )
-    }
-    if (!URL.revokeObjectURL) {
-      Object.defineProperty(URL, 'revokeObjectURL', {
-        writable: true,
-        value: vi.fn(),
-      })
-    }
+    // jsdom doesn't implement URL.createObjectURL/revokeObjectURL, and restoreAllMocks()
+    // can leave a previous test's replacement behind, so define fresh mocks every time.
+    Object.defineProperty(URL, 'createObjectURL', {
+      writable: true,
+      configurable: true,
+      value: vi.fn().mockReturnValue('blob:http://localhost/fake-url'),
+    })
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      writable: true,
+      configurable: true,
+      value: vi.fn(),
+    })
   })
 
   afterEach(() => {
@@ -143,7 +146,8 @@ describe('ExportStep', () => {
     await user.click(screen.getByRole('button', { name: /Download ZIP/i }))
 
     await waitFor(() => {
-      const exportCall = fetchMock.mock.calls.find((c) => c[0] === '/api/export')
+      // The download URL carries the CSRF token as a query parameter.
+      const exportCall = fetchMock.mock.calls.find((c) => String(c[0]).startsWith('/api/export?token='))
       expect(exportCall).toBeDefined()
     })
   })

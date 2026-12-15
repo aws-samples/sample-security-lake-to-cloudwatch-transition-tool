@@ -5,6 +5,14 @@ import DiscoverStep from './DiscoverStep'
 import { WizardProvider } from '../context/WizardContext'
 import type { IdentityInfo, DiscoveryReport } from '../types'
 
+// The components fetch a CSRF session token before every API call. Stub the api module so
+// each test controls fetch() directly instead of also having to answer /api/session-token.
+vi.mock('../api', () => ({
+  getSessionToken: async () => 'test-token',
+  apiFetch: (url: string, options?: RequestInit) => fetch(url, options),
+}))
+
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function renderInProvider() {

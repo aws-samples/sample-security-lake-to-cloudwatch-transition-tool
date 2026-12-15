@@ -56,13 +56,15 @@ def _fetch_page(url: str, timeout: int = 15) -> str | None:
     """Fetch a URL and return the text content, or None on failure.
 
     Does NOT bypass SSL verification — if certificates can't be verified,
-    the request fails safely.
+    the request fails safely. Only https URLs are fetched.
     """
+    if not url.lower().startswith("https://"):
+        return None
     try:
         req = urllib.request.Request(url, headers={
             "User-Agent": "sl2cw/0.1 (https://github.com/aws-samples)"
         })
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - https only, checked above
             return resp.read().decode("utf-8", errors="replace")
     except (urllib.error.URLError, OSError):
         # Try with certifi bundle if available (common fix for macOS Python)
@@ -70,7 +72,7 @@ def _fetch_page(url: str, timeout: int = 15) -> str | None:
             import certifi
             import ssl as _ssl
             ctx = _ssl.create_default_context(cafile=certifi.where())
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:  # nosec B310 - https only
                 return resp.read().decode("utf-8", errors="replace")
         except (ImportError, urllib.error.URLError, OSError):
             return None
