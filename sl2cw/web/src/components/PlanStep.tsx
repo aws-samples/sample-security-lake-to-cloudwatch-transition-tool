@@ -550,6 +550,7 @@ export default function PlanStep() {
   const [destRegion, setDestRegion] = useState(state.identity?.region ?? 'us-east-1')
   const [telemetryRegionScope, setTelemetryRegionScope] = useState<TelemetryRegionScope>('all_regions')
   const [telemetrySelectedRegions, setTelemetrySelectedRegions] = useState<string[]>([])
+  const [scope, setScope] = useState('')
   const [plan, setPlan] = useState<GenerationPlan | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -576,6 +577,7 @@ export default function PlanStep() {
           telemetry_region_scope: telemetryRegionScope,
           telemetry_selected_regions: telemetryRegionScope === 'selected_regions' ? telemetrySelectedRegions : [],
           custom_source_mapping: {},
+          scope: scope.trim() || null,
         },
       }),
     })
@@ -588,7 +590,7 @@ export default function PlanStep() {
       .finally(() => { if (!cancelled) setLoading(false) })
 
     return () => { cancelled = true }
-  }, [report, iacFormat, ocsfPerSource, destAccountId, destRegion, telemetryRegionScope, telemetrySelectedRegions])
+  }, [report, iacFormat, ocsfPerSource, destAccountId, destRegion, telemetryRegionScope, telemetrySelectedRegions, scope])
 
   if (!report) {
     return <div className="text-sm text-red-600">No discovery report found. Please complete the Discover step first.</div>
@@ -725,6 +727,24 @@ export default function PlanStep() {
               </div>
             )}
           </div>
+        </div>
+
+        {/* Divider */}
+        <div className="h-8 w-px bg-gray-200 hidden sm:block" />
+
+        {/* Rule scope */}
+        <div>
+          <p className="text-xs font-bold text-indigo-600 uppercase tracking-wider mb-1">Rule Scope</p>
+          <p className="text-xs text-gray-500 mb-2">Optional. Default: whole organization</p>
+          <label className="sr-only" htmlFor="rule-scope">Rule scope</label>
+          <input
+            id="rule-scope"
+            type="text"
+            value={scope}
+            onChange={(e) => setScope(e.target.value)}
+            placeholder="AccountId = '123456789012'"
+            className="w-64 px-2.5 py-1.5 text-xs font-mono border border-gray-300 rounded-lg bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+          />
         </div>
 
         {/* Loading indicator */}

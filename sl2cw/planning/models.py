@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 
 class IaCFormat(str, Enum):
@@ -72,6 +72,20 @@ class PlanOptions(BaseModel):
     # ObservabilityAdmin scope syntax, e.g. "AccountId = '123456789012'". When unset,
     # telemetry rules apply to the whole organization and centralization rules use '*'.
     scope: Optional[str] = None
+
+    @field_validator("scope")
+    @classmethod
+    def _validate_scope(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            return None
+        if len(value) > 512:
+            raise ValueError("scope must be 512 characters or fewer")
+        if any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise ValueError("scope must not contain control characters")
+        return value
 
 
 class PlanWarning(BaseModel):

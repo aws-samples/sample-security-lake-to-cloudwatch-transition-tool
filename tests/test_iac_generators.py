@@ -251,7 +251,9 @@ def test_property_8_ocsf_conditional_generation(
 def test_property_9_deployment_order_invariant(plan: GenerationPlan) -> None:
     # Feature: sl2cw, Property 9: IaC Deployment Order Invariant
     gen = _generator_for(plan)
-    files = gen.generate_all(plan)
+    # CloudFormation templates shipped next to Terraform and CDK files (*.cfn.yaml) are
+    # included by the numbered file with the same prefix and are not deployed on their own.
+    files = [f for f in gen.generate_all(plan) if not f.filename.endswith(".cfn.yaml")]
 
     orders = [f.deployment_order for f in files]
 
