@@ -14,7 +14,7 @@ import typer
 
 app = typer.Typer(
     name="sl2cw",
-    help="Security Lake to CloudWatch Logs IaC Generator",
+    help="Generate CloudWatch Logs IaC from an existing Amazon Security Lake configuration",
     add_completion=False,
     invoke_without_command=True,
 )
@@ -232,7 +232,7 @@ def discover(
         False, "--redact", help="Redact sensitive fields (account IDs, ARNs) in exported JSON."
     ),
     max_accounts: int = typer.Option(
-        1000, "--max-accounts", help="Maximum number of accounts to discover."
+        1000, "--max-accounts", help="Maximum number of organization accounts to list (used for the destination account choices)."
     ),
     discovery_timeout: int = typer.Option(
         300, "--discovery-timeout", help="Discovery timeout in seconds."

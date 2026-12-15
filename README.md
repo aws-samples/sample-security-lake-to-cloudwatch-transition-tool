@@ -1,6 +1,8 @@
-# sl2cw — Security Lake to CloudWatch Logs IaC Generator
+# sl2cw: CloudWatch collection setup for Amazon Security Lake users
 
-This sample demonstrates how to use your existing Amazon Security Lake configuration and generates sample Infrastructure-as-Code (IaC) templates for an equivalent Amazon CloudWatch Logs centralization setup. It runs entirely on your local machine using your existing AWS credentials — no cloud infrastructure required.
+Amazon Security Lake continues to be available. This sample is for customers who want to bring the same AWS security and log data into Amazon CloudWatch, for example to analyze it alongside operational telemetry in CloudWatch unified data store. It reads your existing Security Lake configuration and generates sample Infrastructure-as-Code (IaC) templates for an equivalent Amazon CloudWatch Logs centralization setup, so you can transition at your own pace. You can run both side by side while you validate, and decide later what to keep. It runs entirely on your local machine using your existing AWS credentials, with no cloud infrastructure required.
+
+Running both at once means you pay ingestion on both services during the overlap. Start with a limited scope (see `--scope`), validate the data and your downstream consumers, then expand.
 
 The tool is strictly **read-only** during discovery and never creates, modifies, or deletes any resources in your AWS environment.
 
@@ -234,14 +236,14 @@ Create one role per subscriber and provide the Role ARN and Destination Stream A
 
 | Feature | CloudFormation | Terraform | CDK |
 |---|---|---|---|
-| Telemetry enablement (with retention, destination and flow log settings) | Full | Full (awscc provider) | Full |
-| Centralization rules (including the separate EKS rule) | Full | Full | Full |
-| S3 Tables integration for Lake Formation subscribers | Full | Full (in `02`) | Not generated |
-| OCSF transformers | Full | Not generated | Full |
-| S3 Tables query access (Lake Formation registration and grants) | Full | Not generated | Not generated |
-| Subscription filters | Full | Full | Full |
+| Telemetry enablement (retention, destination, flow log settings) | Native | Native (awscc provider) | Native |
+| Centralization rules (including the separate EKS rule) | Native | Native | Native |
+| S3 Tables integration for Lake Formation subscribers | Native | Native | Native |
+| OCSF transformers | Native | Deploys the CloudFormation template | Includes the CloudFormation template |
+| S3 Tables query access (Lake Formation registration and grants) | Native | Deploys the CloudFormation template | Includes the CloudFormation template |
+| Subscription filters | Native | Native | Native |
 
-> **Use CloudFormation for Lake Formation subscribers and OCSF.** The awscc Terraform provider has no telemetry pipelines resource, so OCSF pipelines cannot be expressed in Terraform yet. Lake Formation query access (registering the system-managed `s3tablescatalog` and granting access per subscriber) is generated only for CloudFormation. When these are needed, generate the CloudFormation output for those templates, or deploy the CloudFormation templates from Terraform with `aws_cloudformation_stack`.
+> **Companion templates.** For Terraform and CDK, OCSF pipelines and Lake Formation query access are deployed from the CloudFormation templates, which the export places next to the `.tf` and `.ts` files as `03-ocsf-transformers.cfn.yaml` and `04-s3-tables-and-query-access.cfn.yaml`. Keep them in the same directory as the numbered file that references them. The awscc Terraform provider has no telemetry pipelines resource, and using the same templates keeps OCSF and Lake Formation behavior identical in all three formats.
 
 > **Limit the first deployment with `--scope`.** By default, telemetry rules apply to every account in the organization and to all selected regions. Pass `--scope "AccountId = '123456789012'"` to `sl2cw discover --headless` to apply the rules and the centralization source to one account first. The same value is used in all three formats. Changing the scope of a deployed multi-region telemetry rule can take several minutes and may time out in CloudFormation, so choose the scope before the first deployment.
 

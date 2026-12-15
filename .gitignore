@@ -26,8 +26,6 @@ sl2cw/web/node_modules/
 sl2cw-output/
 sl2cw-output-*/
 sl2cw-output-*.zip
-sl2cw-migration-*/
-sl2cw-migration-*.zip
 
 # Hypothesis (property-based testing)
 .hypothesis/

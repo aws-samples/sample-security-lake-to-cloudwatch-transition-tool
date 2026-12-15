@@ -6,6 +6,14 @@ import PlanStep from './PlanStep'
 import { WizardProvider, useWizard } from '../context/WizardContext'
 import type { DiscoveryReport, GenerationPlan } from '../types'
 
+// The components fetch a CSRF session token before every API call. Stub the api module so
+// each test controls fetch() directly instead of also having to answer /api/session-token.
+vi.mock('../api', () => ({
+  getSessionToken: async () => 'test-token',
+  apiFetch: (url: string, options?: RequestInit) => fetch(url, options),
+}))
+
+
 // ── Fixtures ──────────────────────────────────────────────────────────────────
 
 const mockReport: DiscoveryReport = {
@@ -146,8 +154,10 @@ describe('PlanStep', () => {
       )
     })
 
-    const callBody = JSON.parse(fetchMock.mock.calls[0][1].body)
+    const planCall = fetchMock.mock.calls.find((c) => c[0] === '/api/plan')!
+    const callBody = JSON.parse(planCall[1].body)
     expect(callBody.options.iac_format).toBe('cloudformation')
+    expect(callBody.options.scope).toBeNull()
     expect(callBody.report.account_id).toBe('123456789012')
   })
 
@@ -155,8 +165,8 @@ describe('PlanStep', () => {
     renderWithReport()
 
     await waitFor(() => {
-      expect(screen.getByText('Security Lake (current)')).toBeInTheDocument()
-      expect(screen.getByText('CloudWatch Logs (proposed)')).toBeInTheDocument()
+      expect(screen.getByText('Security Lake — current')).toBeInTheDocument()
+      expect(screen.getByText('CloudWatch Telemetry — proposed')).toBeInTheDocument()
     })
   })
 
@@ -172,57 +182,76 @@ describe('PlanStep', () => {
 
     // Wait for initial render
     await waitFor(() => {
-      expect(screen.getByLabelText('CDK')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'CDK' })).toBeInTheDocument()
     })
 
     // Click CDK radio
-    await user.click(screen.getByLabelText('CDK'))
+    await user.click(screen.getByRole('button', { name: 'CDK' }))
 
     await waitFor(() => {
-      const calls = fetchMock.mock.calls
+      const calls = fetchMock.mock.calls.filter((c) => c[0] === '/api/plan')
       const lastCall = calls[calls.length - 1]
       const body = JSON.parse(lastCall[1].body)
       expect(body.options.iac_format).toBe('cdk')
     })
   })
 
-  it('OCSF toggle shows version selector when enabled', async () => {
+  it('OCSF switch shows the version when enabled', async () => {
     const user = userEvent.setup()
     renderWithReport()
 
     await waitFor(() => {
-      expect(screen.getByLabelText('Enable OCSF')).toBeInTheDocument()
+      expect(screen.getAllByRole('switch').length).toBeGreaterThan(0)
     })
 
-    // Version selector should not be visible initially
-    expect(screen.queryByLabelText('V1.1')).not.toBeInTheDocument()
+    // Not visible while every switch is off
+    expect(screen.queryByText('V1.5')).not.toBeInTheDocument()
 
-    // Enable OCSF
-    await user.click(screen.getByLabelText('Enable OCSF'))
+    const enabledSwitch = screen.getAllByRole('switch').find((el) => !el.hasAttribute('disabled'))!
+    await user.click(enabledSwitch)
 
     await waitFor(() => {
-      expect(screen.getByLabelText('V1.1')).toBeInTheDocument()
-      expect(screen.getByLabelText('V1.5')).toBeInTheDocument()
+      expect(screen.getByText('V1.5')).toBeInTheDocument()
     })
   })
 
-  it('OCSF toggle hides version selector when disabled', async () => {
+  it('OCSF switch hides the version when disabled', async () => {
     const user = userEvent.setup()
     renderWithReport()
 
     await waitFor(() => {
-      expect(screen.getByLabelText('Enable OCSF')).toBeInTheDocument()
+      expect(screen.getAllByRole('switch').length).toBeGreaterThan(0)
     })
 
-    // Enable then disable
-    await user.click(screen.getByLabelText('Enable OCSF'))
+    const enabledSwitch = screen.getAllByRole('switch').find((el) => !el.hasAttribute('disabled'))!
+    await user.click(enabledSwitch)
     await waitFor(() => {
-      expect(screen.getByLabelText('V1.1')).toBeInTheDocument()
+      expect(screen.getByText('V1.5')).toBeInTheDocument()
     })
 
-    await user.click(screen.getByLabelText('Enable OCSF'))
+    await user.click(enabledSwitch)
     await waitFor(() => {
-      expect(screen.queryByLabelText('V1.1')).not.toBeInTheDocument()
+      expect(screen.queryByText('V1.5')).not.toBeInTheDocument()
+    })
+  })
+
+  it('rule scope is sent with the plan request', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve(mockPlan),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const user = userEvent.setup()
+    renderWithReport()
+
+    const input = await screen.findByLabelText('Rule scope')
+    await user.type(input, "AccountId = '123456789012'")
+
+    await waitFor(() => {
+      const calls = fetchMock.mock.calls.filter((c) => c[0] === '/api/plan')
+      const body = JSON.parse(calls[calls.length - 1][1].body)
+      expect(body.options.scope).toBe("AccountId = '123456789012'")
     })
   })
 
@@ -230,7 +259,7 @@ describe('PlanStep', () => {
     renderWithReport()
 
     await waitFor(() => {
-      expect(screen.getByText('Retention Mapping')).toBeInTheDocument()
+      expect(screen.getByText('Retention')).toBeInTheDocument()
       // Both original and mapped are "90 days" - use getAllByText
       expect(screen.getAllByText('90 days').length).toBeGreaterThanOrEqual(1)
       expect(screen.getByText('ROUTE53')).toBeInTheDocument()
@@ -249,7 +278,7 @@ describe('PlanStep', () => {
     renderWithReport()
 
     await waitFor(() => {
-      expect(screen.getByText(/Warnings/)).toBeInTheDocument()
+      expect(screen.getByText(/\d+ Warning/)).toBeInTheDocument()
       expect(screen.getByText('Retention capped at 3653 days')).toBeInTheDocument()
     })
   })
