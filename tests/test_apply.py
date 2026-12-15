@@ -619,4 +619,4 @@ def test_federation_retry_gives_up_after_a_few_minutes(monkeypatch):
         sleep=lambda s: clock.__setitem__("t", clock["t"] + s),
     )
     assert code == 1
-    assert 3 <= cfn.executed.count("sl2cw-s3-tables-access") <= 7  # about five minutes of one-minute retries
+    assert 8 <= cfn.executed.count("sl2cw-s3-tables-access") <= 14  # about ten minutes of one-minute retries
