@@ -120,10 +120,10 @@ sl2cw check-updates --auto-add
 
 **Prerequisites (set up once, by your organization administrator):**
 1. In the organization management account, turn on CloudWatch telemetry configuration (CloudWatch console, Settings, Telemetry config), or run `aws observabilityadmin start-telemetry-evaluation-for-organization`. This enables trusted access and starts resource discovery. It can take a couple of minutes to show as running, and the first attempt can fail while service-linked roles are created, so run it again if so.
-2. Register the account you will run from as a delegated administrator for `observabilityadmin.amazonaws.com`.
+2. Register the account you will run from as a delegated administrator for `observabilityadmin.amazonaws.com`. (The organization management account also passes the check.)
 3. Run sl2cw with credentials for that account. `sl2cw apply` checks both prerequisites first and stops with an explanation if either is missing.
 
-**Preview first.** Without `--apply` the command only previews: it runs discovery (read-only), builds the templates, creates a change set for each stack, prints what would change, and removes the change sets. You must say where the rules apply, either `--scope "AccountId = '123456789012'"` for one account (recommended for a first deployment) or `--whole-organization`.
+**Preview first.** Without `--apply` the command only previews: it runs discovery (read-only), builds the templates, creates a change set for each stack, prints what would change, and removes the change sets. For a stack that does not exist yet, CloudFormation needs an empty placeholder stack to hold the change set; the preview creates it and removes it again. You must say where the rules apply, either `--scope "AccountId = '123456789012'"` for one account (recommended for a first deployment) or `--whole-organization`.
 
 ```bash
 # Preview
@@ -140,6 +140,9 @@ sl2cw destroy --profile security-admin --region us-east-1 --apply --confirm-acco
 
 | Option | Meaning |
 |---|---|
+| `--scope EXPR` | Where the rules apply, for example `AccountId = '123456789012'`. Required unless you pass `--whole-organization` |
+| `--whole-organization` | Apply the rules to every account in the organization |
+| `--stack-prefix NAME` | Prefix for stack names (default `sl2cw`; letters, digits and hyphens, starting with a letter) |
 | `--region` | Region to deploy to. It is also the centralization destination region |
 | `--ocsf-version v1.5` | Also deploy OCSF pipelines |
 | `--only 01,02` | Deploy only some templates |
@@ -148,6 +151,7 @@ sl2cw destroy --profile security-admin --region us-east-1 --apply --confirm-acco
 | `--allow-incomplete` | Continue even if discovery was incomplete (not recommended) |
 
 **Things to know**
+- sl2cw tags every stack it creates (`created-by=sl2cw`) and will only update or delete stacks that carry the tag. A stack with the same name that it did not create is left alone and reported. A failed first attempt that sl2cw created (`ROLLBACK_COMPLETE`) is deleted and recreated on `--apply`; a preview never deletes anything.
 - Deployment happens in template order and stops at the first failure. Re-running is safe; stacks with no changes are left alone.
 - Template 04 (Lake Formation access) fails with "Database not found" until log data has flowed through the S3 Tables integration. Deploy 01 and 02 first, wait for data, then run again with `--only 04` or `--wait-for-data-minutes`.
 - Changing the scope of rules that are already deployed to many regions can take several minutes and may time out in CloudFormation. Choose the scope before the first deployment.
